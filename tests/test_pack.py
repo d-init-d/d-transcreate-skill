@@ -505,8 +505,13 @@ class PackSmokeTests(unittest.TestCase):
                 # Keep full paragraph structure and sufficient word count with scene markers
                 paras = [p.strip() for p in src_text.split("\n\n") if p.strip()]
                 # Keep scene numbering once; internal chunk IDs must not leak in published prose.
-                paras[0] = f"# Scene {idx} Translated"
-                translated = "\n\n".join(paras) + "\n"
+                # Produce synthetic translated body paragraphs (preserving paragraph/word/number parity)
+                # so unchanged-body fidelity QA does not flag verbatim untranslated source prose.
+                translated_paras = [f"# Scene {idx} Translated"]
+                for p_i, p in enumerate(paras[1:], 1):
+                    tokens = [f"ban{w_i}" if tok.isalpha() else tok for w_i, tok in enumerate(p.split(), 1)]
+                    translated_paras.append(" ".join(tokens))
+                translated = "\n\n".join(translated_paras) + "\n"
                 valid_outputs[cid] = translated
                 out_file = ws / row["output_path"]
                 out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1362,9 +1367,40 @@ class PackSmokeTests(unittest.TestCase):
             )
             sync_data = json.loads(sync_res.stdout)
             self.assertGreater(sync_data["pruned_unused"], 0)
+            self.assertTrue(sync_data["promote_blocked_by_qa"])
+            self.assertEqual(sync_data["promoted"], 0)
+            self.assertEqual(sync_data["ledger_sync"]["added_to_csv"], 1)
+            self.assertNotIn("Circuit breaker", mem_copy.read_text(encoding="utf-8"))
+
+            # Promotion requires a completed, QA-approved translation.
+            manifest_path = ws / "chunk-manifest.csv"
+            with manifest_path.open("r", encoding="utf-8", newline="") as f:
+                reader = csv.DictReader(f)
+                fieldnames = reader.fieldnames
+                manifest_rows = list(reader)
+            self.assertEqual(len(manifest_rows), 1)
+            for row in manifest_rows:
+                target = ws / row["output_path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    "# Tổng quan\n\nĐảm bảo tính lũy đẳng và Nguồn chân lý duy nhất trên các nút API.\n",
+                    encoding="utf-8",
+                )
+                row["status"] = "done"
+                row["qa_status"] = "passed"
+            with manifest_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(manifest_rows)
+
+            sync_data = json.loads(run_command(
+                PYTHON, BOOK_OPS, "sync-glossary",
+                "--workspace", ws, "--memory", mem_copy,
+                "--approve-clean", "--promote", "--json",
+            ).stdout)
+            self.assertFalse(sync_data["promote_blocked_by_qa"], sync_data["warnings"])
             self.assertEqual(sync_data["promoted"], 1)  # Circuit breaker promoted
             self.assertEqual(sync_data["promoted_skipped_project_specific"], 1)  # Zyrath skipped
-            self.assertEqual(sync_data["ledger_sync"]["added_to_csv"], 1)
 
             with mem_copy.open("r", encoding="utf-8", newline="") as f:
                 mem_terms = {r["term"] for r in csv.DictReader(f)}

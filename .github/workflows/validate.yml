@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, python: "3.8"}
+          - {os: ubuntu-24.04, python: "3.8"}  # actions/python-versions 3.8.18 provides ubuntu-24.04 (no ubuntu-26.04)
           - {os: ubuntu-latest, python: "3.11"}
           - {os: macos-latest, python: "3.11"}
           - {os: windows-latest, python: "3.11"}

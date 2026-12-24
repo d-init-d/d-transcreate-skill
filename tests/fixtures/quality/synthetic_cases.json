@@ -32,6 +32,75 @@
       "source_locale": "en",
       "source": "<!-- @b0 -->\nCheck [ref](notes.xhtml#fn1) and https://example.org/a.\n\n<!-- @b1 -->\n| Col |\n|---|\n| Val |",
       "target": "<!-- @b0 -->\n<!-- @b0 -->\nKiểm tra liên kết bị thiếu và 灵气浓郁 chưa dịch."
+    },
+    "translated_heading_unchanged_body_negative": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Chapter 1: Battery Safety\n\nThe battery delivers 140 W and remains stable throughout the endurance test.",
+      "target": "# Chương 1: An toàn pin\n\nThe battery delivers 140 W and remains stable throughout the endurance test."
+    },
+    "translated_heading_translated_body_positive": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Chapter 1: Battery Safety\n\nThe battery delivers 140 W and remains stable throughout the endurance test.",
+      "target": "# Chương 1: An toàn pin\n\nPin cung cấp 140 W và duy trì ổn định trong suốt bài kiểm tra độ bền."
+    },
+    "partial_untranslated_paragraph_negative": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Section 2\n\nFirst paragraph describes the circuit layout.\n\nSecond paragraph explains why thermal throttling activates above 85°C under sustained load.",
+      "target": "# Mục 2\n\nĐoạn đầu tiên mô tả bố cục mạch điện.\n\nSecond paragraph explains why thermal throttling activates above 85°C under sustained load."
+    },
+    "partial_untranslated_paragraph_positive": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Section 2\n\nFirst paragraph describes the circuit layout.\n\nSecond paragraph explains why thermal throttling activates above 85°C under sustained load.",
+      "target": "# Mục 2\n\nĐoạn đầu tiên mô tả bố cục mạch điện.\n\nĐoạn thứ hai giải thích vì sao cơ chế giảm xung nhiệt kích hoạt trên 85°C khi chịu tải kéo dài."
+    },
+    "protected_name_vietnamese_multiword_positive": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "protected_names": [
+        "Nguyễn Văn A"
+      ],
+      "source": "The report was reviewed by Nguyễn Văn A yesterday.",
+      "target": "Báo cáo đã được Nguyễn Văn A rà soát hôm qua."
+    },
+    "protected_name_vietnamese_multiword_negative": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "protected_names": [
+        "Nguyễn Văn A"
+      ],
+      "source": "The report was reviewed by Nguyễn Văn A yesterday.",
+      "target": "Báo cáo đã được Nguyễn Văn An rà soát hôm qua."
+    },
+    "protected_name_nospace_cjk_bounded_positive": {
+      "locale": "ja-JP",
+      "source_locale": "en",
+      "protected_names": [
+        "東京"
+      ],
+      "source": "The conference is held in 東京 this autumn.",
+      "target": "今秋の会議は 東京 で開催されます。"
+    },
+    "protected_name_nospace_cjk_uncertain_boundary": {
+      "locale": "ja-JP",
+      "source_locale": "en",
+      "protected_names": [
+        "東京"
+      ],
+      "source": "The conference is held in 東京 this autumn.",
+      "target": "今秋の会議は東京都で開催されます。"
+    },
+    "protected_name_nospace_thai_uncertain_boundary": {
+      "locale": "th-TH",
+      "source_locale": "en",
+      "protected_names": [
+        "กรุงเทพ"
+      ],
+      "source": "The delegation arrived in กรุงเทพ on Monday.",
+      "target": "คณะผู้แทนเดินทางถึงกรุงเทพมหานครในวันจันทร์"
     }
   },
   "glossary_cases": {
@@ -64,7 +133,7 @@
     "proposals": [
       {
         "term": "rate limit",
-        "preferred_translation": "gi\u01a1\u0301i ha\u0323n t\u00e2\u0300n su\u00e2\u0301t",
+        "preferred_translation": "giới hạn tần suất",
         "forbidden_translation": "giới hạn tốc độ",
         "term_class": "technical-term",
         "context": "API",

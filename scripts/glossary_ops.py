@@ -18,6 +18,18 @@ Result Dict Schema:
   - findings (List[Dict[str, Any]])  : shared 7-key findings (GLS_CONFLICT, GLS_MALFORMED, GLS_PROMOTE_BLOCKED)
   - glossary_sha256 (str)            : deterministic SHA-256 of canonical merged rows
   - idempotent (bool)                : True iff applying `proposals` caused zero state mutations
+
+Helium Persistence & Caller Plan (`scripts/book_ops.py`):
+  1. Read existing `<workspace>/glossary.csv` rows, `<workspace>/glossary-inbox.jsonl` proposals,
+     and any open conflict records from `<workspace>/glossary-conflicts.jsonl`.
+  2. Pass `policy={"approve_clean": approve_clean, "include_proper_nouns": include_proper_nouns,
+     "blocked_keys": blocked_keys, "existing_conflicts": open_conflicts}` into `plan_glossary_sync`.
+  3. Abort all writes if any finding has `severity == "error"`.
+  4. When `plan["idempotent"]` is True and `plan["conflicts"]` equals persisted open conflicts,
+     perform an exact byte no-op (do not rewrite `glossary.csv` or `glossary-conflicts.jsonl`).
+  5. Otherwise atomically write `plan["rows"]` to `glossary.csv` and persist `plan["conflicts"]`
+     to `glossary-conflicts.jsonl` (never clearing open conflicts just because inbox is empty).
+  6. Promote only `plan["promotable"]` to Tier-1 shared memory when `--promote` is requested.
 """
 
 import csv
@@ -56,9 +68,12 @@ COMMON_DOMAIN_TERMS = frozenset({
 })
 
 PROJECT_ONLY_TERM_CLASSES = frozenset({
-    "proper-name", "proper_name", "proper-noun", "character", "place",
+    "proper-name", "proper_name", "proper-noun", "proper_noun", "character", "place",
     "person", "organization", "work-specific", "location", "magic_skill", "rank_title",
+    "brand", "acronym_project",
 })
+
+ALLOWED_GLOSSARY_STATUSES = frozenset({"proposed", "approved", "needs-review", "rejected"})
 
 
 # ---------------------------------------------------------------------------
@@ -177,8 +192,41 @@ def plan_glossary_sync(
     merged: List[Dict[str, str]] = []
     index: Dict[Tuple[str, str], int] = {}
     findings: List[Dict[str, Any]] = []
-    conflicts: List[Dict[str, str]] = []
-    conflict_keys: Set[Tuple[str, str]] = set(pol.get("blocked_keys", ()))
+    conflicts: List[Dict[str, Any]] = []
+    seen_conflict_sigs: Set[Tuple[str, str, str, str]] = set()
+    conflict_keys: Set[Tuple[str, str]] = set()
+
+    for bk in pol.get("blocked_keys", ()):
+        if isinstance(bk, (tuple, list)) and len(bk) == 2:
+            conflict_keys.add((_nfc(bk[0]).lower(), _nfc(bk[1]).lower()))
+
+    # Carry forward previously persisted open conflicts so clearing inbox never drops them
+    for prev_c in pol.get("existing_conflicts", ()):
+        if not isinstance(prev_c, Mapping):
+            continue
+        p_term = _nfc(prev_c.get("term", ""))
+        p_ctx = _nfc(prev_c.get("context", ""))
+        p_exp = _nfc(prev_c.get("existing_preferred", ""))
+        p_inc = _nfc(prev_c.get("incoming_preferred", ""))
+        if not p_term:
+            continue
+        k = (p_term.lower(), p_ctx.lower())
+        conflict_keys.add(k)
+        sig = (p_term.lower(), p_ctx.lower(), p_exp, p_inc)
+        if sig not in seen_conflict_sigs:
+            seen_conflict_sigs.add(sig)
+            conflicts.append(dict(prev_c))
+
+    def _record_conflict(entry: Dict[str, Any]) -> None:
+        sig = (
+            _nfc(entry.get("term", "")).lower(),
+            _nfc(entry.get("context", "")).lower(),
+            _nfc(entry.get("existing_preferred", "")),
+            _nfc(entry.get("incoming_preferred", "")),
+        )
+        if sig not in seen_conflict_sigs:
+            seen_conflict_sigs.add(sig)
+            conflicts.append(entry)
 
     # Load and NFC-normalize existing rows deterministically
     for idx, raw in enumerate(rows, 1):
@@ -203,7 +251,7 @@ def plan_glossary_sync(
             existing = merged[index[k]]
             if existing["preferred_translation"] != norm["preferred_translation"]:
                 conflict_keys.add(k)
-                conflicts.append({
+                _record_conflict({
                     "term": norm["term"],
                     "context": norm["context"],
                     "existing_preferred": existing["preferred_translation"],
@@ -273,7 +321,7 @@ def plan_glossary_sync(
             existing = merged[index[k]]
             if existing["preferred_translation"] != cand["preferred_translation"]:
                 conflict_keys.add(k)
-                conflicts.append({
+                _record_conflict({
                     "term": cand["term"],
                     "context": cand["context"],
                     "existing_preferred": existing["preferred_translation"],
@@ -316,10 +364,14 @@ def plan_glossary_sync(
             merged.append(cand)
             added += 1
 
-    # Persist a review-required status; a cleared inbox cannot silently approve it.
+    # Mark non-approved conflicted rows as needs-review so a cleared inbox cannot
+    # silently auto-approve them, while NEVER silently mutating a prior `approved` status.
     review_changed = 0
     for r in merged:
-        if _glossary_key(r) in conflict_keys and r["status"] != "needs-review":
+        k = _glossary_key(r)
+        if r["status"] == "needs-review":
+            conflict_keys.add(k)
+        elif k in conflict_keys and r["status"] != "approved":
             r["status"] = "needs-review"
             review_changed += 1
 

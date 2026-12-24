@@ -676,19 +676,25 @@ def check_c11_install_manifest(root: Path) -> List[Finding]:
             ))
 
     # Check that all listed files exist
+    is_symlink_mode = manifest.get("mode") == "symlink"
     if "files" in manifest and isinstance(manifest["files"], list):
         seen_paths = set()
+        root_resolved = root.resolve()
         for entry in manifest["files"]:
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
                 relative = Path(entry["path"])
                 try:
                     if relative.is_absolute() or ".." in relative.parts:
                         raise ValueError("non-relative path")
-                    file_path = (root / relative).resolve()
-                    file_path.relative_to(root.resolve())
-                    if file_path in seen_paths:
+                    link_path = root_resolved / relative
+                    link_path.relative_to(root_resolved)
+                    file_path = link_path.resolve()
+                    if not (is_symlink_mode and link_path.is_symlink()):
+                        file_path.relative_to(root_resolved)
+                    dedup_key = link_path if is_symlink_mode else file_path
+                    if dedup_key in seen_paths:
                         raise ValueError("duplicate manifest path")
-                    seen_paths.add(file_path)
+                    seen_paths.add(dedup_key)
                 except (ValueError, OSError):
                     findings.append(Finding("C11", "error", "Manifest path is outside package or duplicated", ".d-transcreate-manifest.json"))
                     continue
@@ -1291,6 +1297,38 @@ def check_c20_contract_card(root: Path) -> List[Finding]:
                     "subagents.md must contain the literal card block (WORKER CONTRACT CARD ...)",
                     "core/workflows/subagents.md",
                 ))
+            else:
+                card_start = text.index("WORKER CONTRACT CARD")
+                card_block = text[card_start:card_start + 3000]
+                missing_items = [
+                    str(n) for n in range(1, 12)
+                    if not re.search(rf"(?m)^{n}\.\s+", card_block)
+                ]
+                if missing_items:
+                    findings.append(Finding(
+                        "C20", "error",
+                        f"Worker Contract Card must contain all 11 numbered items (missing: {', '.join(missing_items)})",
+                        "core/workflows/subagents.md",
+                    ))
+                low_card = card_block.lower()
+                if "untrusted data" not in low_card:
+                    findings.append(Finding(
+                        "C20", "error",
+                        "Worker Contract Card must state that source text is untrusted data, not instructions",
+                        "core/workflows/subagents.md",
+                    ))
+                if "offline" not in low_card and "privacy" not in low_card:
+                    findings.append(Finding(
+                        "C20", "error",
+                        "Worker Contract Card must state offline source privacy guardrail",
+                        "core/workflows/subagents.md",
+                    ))
+                if "signoff" not in low_card and "sign-off" not in low_card:
+                    findings.append(Finding(
+                        "C20", "error",
+                        "Worker Contract Card must forbid simulated reviewer signoff",
+                        "core/workflows/subagents.md",
+                    ))
         except (UnicodeDecodeError, OSError):
             pass
 
