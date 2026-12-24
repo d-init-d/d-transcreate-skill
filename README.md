@@ -1,5 +1,7 @@
 # D Transcreate Skill
 
+![D Transcreate — translation and transcreation for AI agents](.github/assets/d-transcreate-readme.png)
+
 A portable translation and transcreation skill for AI agents. Use it to translate books, manuals, legal and policy texts, fiction, subtitles, scripts, and other substantial documents with controlled terminology, consistent voice, context-safe chunking, durable artifacts, and audit-ready QA.
 
 The repository is a **portable skill package**: the root `SKILL.md` and `core/` work in any agent runtime. Platform adapters under `adapters/` are optional compatibility layers for hosts that support native skill or agent formats.
