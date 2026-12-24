@@ -20,21 +20,26 @@ optional PyMuPDF/pdfplumber/pdfminer/pypdf acceleration for complex PDFs):
   - verify:        Enforce 100% manifest completeness, language-pair parity, dossier readiness,
                    formal data/URL parity, CJK leakage checks, Vietnamese locale linting,
                    and glossary compliance.
-  - merge:         Run verify (unless --no-verify), assemble the final book as .md, clean .txt,
+  - merge:         Run mandatory verification, assemble the final book as .md, clean .txt,
                    .epub (with anchor-locked Layout-Preserving EPUB Mode), or both (.txt + .epub),
                    and record Completeness Audit in qa-report.md.
 """
 
 import argparse
+import contextlib
 import csv
+import hashlib
 import html
 import io
 import json
+import os
 import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unicodedata
 import uuid
 import warnings
 import xml.etree.ElementTree as ET
@@ -44,10 +49,240 @@ from collections import Counter
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote
 
-SKILL_VERSION = "1.1.0"
+from quality_checks import check_fidelity, check_manifest, validate_ledger, D_RESEARCH_ACCEPTED_HEADERS
+from glossary_ops import plan_glossary_sync
+
+try:
+    import fcntl as _fcntl  # type: ignore
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt  # type: ignore
+except ImportError:
+    _msvcrt = None
+
+SKILL_VERSION = "1.2.0"
+
+
+# ---------------------------------------------------------------------------
+# Integrity, Atomic IO, File Locking & Workspace Boundary Helpers (CARD A)
+# ---------------------------------------------------------------------------
+
+_SAFE_CHUNK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    """Compute SHA-256 hex digest of bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    """Compute SHA-256 hex digest of UTF-8 text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file without loading it all into memory."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes atomically via a same-directory temporary file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Write UTF-8 text atomically via a same-directory temporary file and os.replace."""
+    _atomic_write_bytes(path, text.encode(encoding))
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy a file atomically via a same-directory temporary file and os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            with src.open("rb") as sf:
+                shutil.copyfileobj(sf, tf)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(dst))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Best-effort cross-platform advisory exclusive file lock (stdlib only)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    locked = False
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            locked = True
+        elif _msvcrt is not None:
+            fh.seek(0)
+            _msvcrt.locking(fh.fileno(), _msvcrt.LK_LOCK, 1)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                elif _msvcrt is not None:
+                    fh.seek(0)
+                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        fh.close()
+
+
+def _is_safe_chunk_id(chunk_id: str) -> bool:
+    """Return True if chunk_id is a safe single-segment workspace identifier."""
+    return bool(chunk_id and _SAFE_CHUNK_ID_RE.match(chunk_id) and ".." not in chunk_id)
+
+
+def _is_within_dir(target: Path, base_dir: Path) -> bool:
+    """Return True if resolved target lies strictly inside or equals resolved base_dir."""
+    base_res = base_dir.resolve()
+    tgt_res = target.resolve()
+    try:
+        tgt_res.relative_to(base_res)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_inside_workspace(workspace: Path, raw_path: str, label: str = "path") -> Path:
+    """
+    Resolve a workspace-relative path and enforce containment inside `workspace`.
+    Rejects absolute paths, parent-escaping `..` paths, NUL bytes, and symlinks
+    that resolve outside the workspace root.
+    """
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError(f"Unsafe or empty {label}: {raw_path!r}")
+    normalized = raw_path.replace("\\", "/")
+    p_rel = Path(normalized)
+    if p_rel.is_absolute() or (len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha()):
+        raise ValueError(f"Absolute {label} is not allowed outside workspace: {raw_path!r}")
+    if ".." in posixpath.normpath(normalized).split("/"):
+        raise ValueError(f"Parent-escaping {label} is not allowed: {raw_path!r}")
+    ws_root = workspace.resolve()
+    candidate = (ws_root / normalized).resolve()
+    if not _is_within_dir(candidate, ws_root):
+        raise ValueError(f"{label} resolves outside workspace boundary: {raw_path!r}")
+    return candidate
+
+
+def _same_resolved_path(a: Path, b: Path) -> bool:
+    """Return True if two paths refer to the same resolved location."""
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
+
+
+def _validate_safe_output_path(
+    out_path: Path,
+    workspace: Optional[Path] = None,
+    source_path: Optional[Path] = None,
+    template_epub: Optional[Path] = None,
+    protected_paths: Sequence[Path] = (),
+) -> None:
+    """Reject output paths that would overwrite the source, template, or workspace state."""
+    out_res = out_path.resolve()
+    if source_path is not None:
+        src_res = source_path.resolve()
+        if src_res.is_file() and out_res == src_res:
+            raise ValueError(f"Refusing to overwrite source file: {out_path}")
+        if src_res.is_dir() and _is_within_dir(out_res, src_res):
+            raise ValueError(f"Refusing to write output inside source directory: {out_path}")
+    if template_epub is not None and out_res == template_epub.resolve():
+        raise ValueError(f"Refusing to overwrite preserved EPUB template: {out_path}")
+    for pp in protected_paths:
+        if out_res == pp.resolve():
+            raise ValueError(f"Refusing to overwrite protected workspace file: {out_path}")
+    if workspace is not None:
+        ws_res = workspace.resolve()
+        if _is_within_dir(out_res, ws_res / "source_chunks"):
+            raise ValueError(f"Refusing to overwrite file inside source_chunks/: {out_path}")
+        if _is_within_dir(out_res, ws_res / "output"):
+            raise ValueError(f"Refusing to overwrite chunk output inside output/: {out_path}")
+        protected_names = {
+            "chunk-manifest.csv",
+            ".book-scan-meta.json",
+            ".source-template.epub",
+            "glossary.csv",
+            "glossary-inbox.jsonl",
+            "evidence-ledger.csv",
+            "evidence-ledger.jsonl",
+            "research-coverage.json",
+            "research-dossier.md",
+            "translation-brief.md",
+            "style-sheet.md",
+            "story-bible.md",
+            "domain-map.md",
+            "context-plan.md",
+            "source-map.md",
+            "unresolved-issues.md",
+            "qa-report.md",
+            "candidate-terms.json",
+        }
+        if out_res.parent == ws_res and out_res.name in protected_names:
+            raise ValueError(f"Refusing to overwrite protected workspace artifact: {out_path}")
+
 
 D_RESEARCH_LEDGER_37_HEADER = [
     "claim_id",
@@ -576,8 +811,15 @@ _XHTML_ALL_BLOCK_TAGS = {
 }
 _XHTML_LEAF_TAGS = {
     "blockquote", "caption", "dd", "div", "dt", "figcaption",
-    "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "td", "th",
+    "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "pre", "td", "th",
 }
+
+_ATTR_ID_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_:-])(?:xml:)?id\s*=\s*(["'])(.*?)\1""")
+_ATTR_NAME_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_:-])name\s*=\s*(["'])(.*?)\1""")
+_ATTR_HREF_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_:-])href\s*=\s*(["'])(.*?)\1""")
+_ATTR_SRC_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_:-])src\s*=\s*(["'])(.*?)\1""")
+_ATTR_ALT_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_:-])alt\s*=\s*(["'])(.*?)\1""")
+_MALFORMED_ANCHOR_RE = re.compile(r"<!--[^>]*@b\b[^>]*(?:-->|$)|<!--[^>]*@b[^-]*$", re.IGNORECASE)
 
 
 def _find_tag_end(text: str, start: int) -> int:
@@ -599,8 +841,27 @@ def _find_tag_end(text: str, start: int) -> int:
     return -1
 
 
+def _strip_pre_xhtml_to_md(inner_html: str) -> str:
+    """Convert <pre> inner XHTML to a fenced Markdown code block preserving whitespace."""
+    m_code = re.match(r"(?is)^\s*<code(?:\s[^>]*)?>(.*)</code>\s*$", inner_html)
+    raw = m_code.group(1) if m_code else inner_html
+    raw = re.sub(r"(?i)<br\s*/?>", "\n", raw)
+    raw = re.sub(r"<[^>]+>", "", raw)
+    decoded = html.unescape(raw)
+    if not decoded.strip():
+        return ""
+    max_ticks = 0
+    for m_bt in re.finditer(r"`+", decoded):
+        if len(m_bt.group(0)) > max_ticks:
+            max_ticks = len(m_bt.group(0))
+    fence = "`" * max(3, max_ticks + 1)
+    return f"{fence}\n{decoded.rstrip(chr(10))}\n{fence}"
+
+
 def _strip_xhtml_tags_to_md(inner_html: str, tag_name: str) -> str:
     """Convert leaf XHTML inner markup into clean Markdown while retaining links/footnotes/images."""
+    if tag_name == "pre":
+        return _strip_pre_xhtml_to_md(inner_html)
     # Strip leading decorative ornament <img> tags (re-attached via _unwrap_full_inline_wrappers)
     s = re.sub(r"^(?:\s*<img\b[^>]*/?>\s*)+", "", inner_html, flags=re.IGNORECASE)
     if not s.strip():
@@ -609,7 +870,7 @@ def _strip_xhtml_tags_to_md(inner_html: str, tag_name: str) -> str:
 
     def _replace_anchor(match: re.Match) -> str:
         attrs, body = match.group(1), match.group(2)
-        m_href = re.search(r'\bhref\s*=\s*(["\'])(.*?)\1', attrs, re.IGNORECASE)
+        m_href = _ATTR_HREF_RE.search(attrs)
         label = re.sub(r"(?is)<(em|i)(?:\s[^>]*)?>(.*?)</\1>", r"*\2*", body)
         label = re.sub(r"(?is)<(strong|b)(?:\s[^>]*)?>(.*?)</\1>", r"**\2**", label)
         label = re.sub(r"(?is)<code(?:\s[^>]*)?>(.*?)</code>", r"`\1`", label)
@@ -624,10 +885,10 @@ def _strip_xhtml_tags_to_md(inner_html: str, tag_name: str) -> str:
 
     def _replace_img(match: re.Match) -> str:
         attrs = match.group(1)
-        m_src = re.search(r'\bsrc\s*=\s*(["\'])(.*?)\1', attrs, re.IGNORECASE)
+        m_src = _ATTR_SRC_RE.search(attrs)
         if not m_src:
             return ""
-        m_alt = re.search(r'\balt\s*=\s*(["\'])(.*?)\1', attrs, re.IGNORECASE)
+        m_alt = _ATTR_ALT_RE.search(attrs)
         src_val = html.unescape(m_src.group(2)).strip()
         alt_val = html.unescape(m_alt.group(2)).strip() if m_alt else ""
         return f"![{alt_val}]({src_val})"
@@ -636,7 +897,11 @@ def _strip_xhtml_tags_to_md(inner_html: str, tag_name: str) -> str:
     s = re.sub(r"(?is)<(em|i)(?:\s[^>]*)?>(.*?)</\1>", r"*\2*", s)
     s = re.sub(r"(?is)<(strong|b)(?:\s[^>]*)?>(.*?)</\1>", r"**\2**", s)
     s = re.sub(r"(?is)<code(?:\s[^>]*)?>(.*?)</code>", r"`\1`", s)
-    s = re.sub(r"(?is)<sup(?:\s[^>]*)?>(.*?)</sup>", lambda m: f"^{{{m.group(1).strip()}}}" if m.group(1).strip() else "", s)
+    s = re.sub(
+        r"(?is)<sup(?:\s[^>]*)?>(.*?)</sup>",
+        lambda m: f"^{{{m.group(1).strip()}}}" if m.group(1).strip() else "",
+        s,
+    )
     s = re.sub(r"<[^>]+>", "", s)
     s = html.unescape(s)
     s = re.sub(r"\s+", " ", s).strip()
@@ -652,13 +917,95 @@ def _strip_xhtml_tags_to_md(inner_html: str, tag_name: str) -> str:
     return s
 
 
-def _find_xhtml_translatable_blocks(raw_xhtml: str) -> List[Dict[str, Any]]:
-    """Locate leaf block elements with exact character spans in an XHTML/HTML string."""
+def _extract_element_ids_from_fragment(fragment_html: str) -> List[str]:
+    """Return all id/xml:id attribute values appearing inside an XHTML fragment."""
+    ids: List[str] = []
+    for m in _ATTR_ID_RE.finditer(fragment_html):
+        val = html.unescape(m.group(2)).strip()
+        if val:
+            ids.append(val)
+    return ids
+
+
+def _extract_preserved_id_anchors(orig_inner: str) -> List[Tuple[str, str]]:
+    """
+    Collect (id_value, empty_self_closing_tag) for inline elements carrying id/xml:id
+    (or <a name="...">) inside orig_inner so empty/non-href anchors survive translation.
+    """
+    anchors: List[Tuple[str, str]] = []
+    seen_ids: Set[str] = set()
+    for m in re.finditer(r"(?is)<([a-z][a-z0-9:_-]*)(\s[^>]*?)/?>", orig_inner):
+        tag_name = m.group(1)
+        attrs = m.group(2)
+        if tag_name.lower() in _XHTML_VOID_TAGS:
+            continue
+        m_id = _ATTR_ID_RE.search(attrs)
+        id_val = html.unescape(m_id.group(2)).strip() if m_id else ""
+        if not id_val and tag_name.lower() == "a":
+            m_name = _ATTR_NAME_RE.search(attrs)
+            if m_name:
+                id_val = html.unescape(m_name.group(2)).strip()
+        if id_val and id_val not in seen_ids:
+            # Skip href anchors here — those are handled by _extract_orig_inline_assets
+            if tag_name.lower() == "a" and _ATTR_HREF_RE.search(attrs):
+                continue
+            seen_ids.add(id_val)
+            clean_attrs = attrs.rstrip("/").rstrip()
+            anchors.append((id_val, f"<{tag_name}{clean_attrs}></{tag_name}>"))
+    return anchors
+
+
+def _find_xhtml_translatable_blocks(raw_xhtml: str, strict_structure: bool = True) -> List[Dict[str, Any]]:
+    """
+    Locate leaf block elements AND direct mixed-content inline text spans inside
+    container blocks (and <body>) with exact character spans in an XHTML/HTML string.
+    Raises ValueError in strict_structure mode when malformed/unbalanced markup
+    prevents safe block mapping.
+    """
     blocks: List[Dict[str, Any]] = []
     elem_stack: List[Dict[str, Any]] = []
     skip_depth = 0
     i = 0
     n = len(raw_xhtml)
+
+    def _emit_mixed_gaps(container: Dict[str, Any], close_lt: int) -> None:
+        child_spans = sorted(container["child_spans"], key=lambda sp: sp[0])
+        cursor = container["inner_start"]
+        for c_start, c_end in child_spans:
+            if c_start > cursor:
+                gap_html = raw_xhtml[cursor:c_start]
+                md = _strip_xhtml_tags_to_md(gap_html, "inline_fragment")
+                if md:
+                    blocks.append({
+                        "outer_start": cursor,
+                        "inner_start": cursor,
+                        "inner_end": c_start,
+                        "outer_end": c_start,
+                        "tag": "inline_fragment",
+                        "open_tag": "",
+                        "close_tag": "",
+                        "inner_html": gap_html,
+                        "md": md,
+                        "xml_ids": _extract_element_ids_from_fragment(gap_html),
+                    })
+            if c_end > cursor:
+                cursor = c_end
+        if close_lt > cursor:
+            gap_html = raw_xhtml[cursor:close_lt]
+            md = _strip_xhtml_tags_to_md(gap_html, "inline_fragment")
+            if md:
+                blocks.append({
+                    "outer_start": cursor,
+                    "inner_start": cursor,
+                    "inner_end": close_lt,
+                    "outer_end": close_lt,
+                    "tag": "inline_fragment",
+                    "open_tag": "",
+                    "close_tag": "",
+                    "inner_html": gap_html,
+                    "md": md,
+                    "xml_ids": _extract_element_ids_from_fragment(gap_html),
+                })
 
     while i < n:
         lt = raw_xhtml.find("<", i)
@@ -666,7 +1013,11 @@ def _find_xhtml_translatable_blocks(raw_xhtml: str) -> List[Dict[str, Any]]:
             break
         if raw_xhtml.startswith("<!--", lt):
             end_c = raw_xhtml.find("-->", lt + 4)
-            i = (end_c + 3) if end_c != -1 else n
+            if end_c == -1:
+                if strict_structure:
+                    raise ValueError("Malformed XHTML: unclosed XML comment")
+                break
+            i = end_c + 3
             continue
         if raw_xhtml.startswith("<?", lt):
             end_pi = raw_xhtml.find("?>", lt + 2)
@@ -683,6 +1034,8 @@ def _find_xhtml_translatable_blocks(raw_xhtml: str) -> List[Dict[str, Any]]:
 
         gt = _find_tag_end(raw_xhtml, lt)
         if gt == -1:
+            if strict_structure:
+                raise ValueError("Malformed XHTML: unclosed tag delimiter '<'")
             break
         tag_raw = raw_xhtml[lt + 1 : gt].strip()
         if not tag_raw:
@@ -698,26 +1051,47 @@ def _find_xhtml_translatable_blocks(raw_xhtml: str) -> List[Dict[str, Any]]:
                     skip_depth -= 1
                 i = gt + 1
                 continue
+            if tname not in (_XHTML_ALL_BLOCK_TAGS | {"body"}):
+                i = gt + 1
+                continue
+            match_idx: Optional[int] = None
             for idx in range(len(elem_stack) - 1, -1, -1):
                 if elem_stack[idx]["tag"] == tname:
-                    popped = elem_stack.pop(idx)
-                    elem_stack = elem_stack[:idx]
-                    if popped["tag"] in _XHTML_LEAF_TAGS and not popped["has_child_block"]:
-                        inner_html = raw_xhtml[popped["inner_start"] : lt]
-                        md = _strip_xhtml_tags_to_md(inner_html, popped["tag"])
-                        if md:
-                            blocks.append({
-                                "outer_start": popped["outer_start"],
-                                "inner_start": popped["inner_start"],
-                                "inner_end": lt,
-                                "outer_end": gt + 1,
-                                "tag": popped["tag"],
-                                "open_tag": raw_xhtml[popped["outer_start"] : popped["inner_start"]],
-                                "close_tag": raw_xhtml[lt : gt + 1],
-                                "inner_html": inner_html,
-                                "md": md,
-                            })
+                    match_idx = idx
                     break
+            if match_idx is None:
+                if strict_structure:
+                    raise ValueError(f"Malformed XHTML: unexpected closing tag </{tname}>")
+                i = gt + 1
+                continue
+            if strict_structure and match_idx != len(elem_stack) - 1:
+                unclosed = elem_stack[-1]["tag"]
+                raise ValueError(f"Malformed XHTML: mismatched closing tag </{tname}> while <{unclosed}> is open")
+            popped = elem_stack.pop(match_idx)
+            elem_stack = elem_stack[:match_idx]
+            if elem_stack and popped["tag"] in _XHTML_ALL_BLOCK_TAGS:
+                elem_stack[-1]["child_spans"].append((popped["outer_start"], gt + 1))
+
+            if popped["tag"] == "body" or popped["has_child_block"]:
+                _emit_mixed_gaps(popped, lt)
+            elif popped["tag"] in _XHTML_LEAF_TAGS:
+                inner_html = raw_xhtml[popped["inner_start"] : lt]
+                md = _strip_xhtml_tags_to_md(inner_html, popped["tag"])
+                if md:
+                    open_tag = raw_xhtml[popped["outer_start"] : popped["inner_start"]]
+                    ids = _extract_element_ids_from_fragment(open_tag) + _extract_element_ids_from_fragment(inner_html)
+                    blocks.append({
+                        "outer_start": popped["outer_start"],
+                        "inner_start": popped["inner_start"],
+                        "inner_end": lt,
+                        "outer_end": gt + 1,
+                        "tag": popped["tag"],
+                        "open_tag": open_tag,
+                        "close_tag": raw_xhtml[lt : gt + 1],
+                        "inner_html": inner_html,
+                        "md": md,
+                        "xml_ids": ids,
+                    })
             i = gt + 1
             continue
 
@@ -736,12 +1110,16 @@ def _find_xhtml_translatable_blocks(raw_xhtml: str) -> List[Dict[str, Any]]:
         if tname in _XHTML_SKIP_TAGS:
             if not self_closing:
                 skip_depth += 1
+            elif elem_stack:
+                elem_stack[-1]["child_spans"].append((lt, gt + 1))
             i = gt + 1
             continue
 
         if tname in _XHTML_ALL_BLOCK_TAGS:
             for ancestor in elem_stack:
                 ancestor["has_child_block"] = True
+            if self_closing and elem_stack:
+                elem_stack[-1]["child_spans"].append((lt, gt + 1))
 
         if not self_closing and tname in (_XHTML_ALL_BLOCK_TAGS | {"body"}):
             elem_stack.append({
@@ -749,10 +1127,15 @@ def _find_xhtml_translatable_blocks(raw_xhtml: str) -> List[Dict[str, Any]]:
                 "outer_start": lt,
                 "inner_start": gt + 1,
                 "has_child_block": False,
+                "child_spans": [],
             })
 
         i = gt + 1
 
+    if strict_structure and elem_stack:
+        raise ValueError(f"Malformed XHTML: unclosed block element <{elem_stack[-1]['tag']}>")
+
+    blocks.sort(key=lambda b: (b["outer_start"], b["inner_start"]))
     return blocks
 
 
@@ -852,7 +1235,7 @@ def _extract_epub_scan_records(epub_path: Path, max_words: int) -> List[Dict[str
             if href not in names:
                 continue
             raw_xhtml = zf.read(href).decode("utf-8", errors="replace")
-            blocks = _find_xhtml_translatable_blocks(raw_xhtml)
+            blocks = _find_xhtml_translatable_blocks(raw_xhtml, strict_structure=True)
             if blocks:
                 groups = _split_epub_blocks_by_max_words(blocks, max_words)
                 full_text = "\n\n".join(b["md"] for b in blocks)
@@ -893,6 +1276,10 @@ def _parse_md_blocks_for_dom(md_text: str) -> List[Dict[str, Any]]:
     for block in paragraphs:
         s = block.strip()
         if not s:
+            continue
+        m_fence = re.match(r"(?s)^(`{3,}|~{3,})[^\n]*\n?(.*?)\n?\1$", s)
+        if m_fence:
+            parsed.append({"kind": "code", "text": m_fence.group(2)})
             continue
         m_head = re.match(r"^(#{1,6})\s+(.+)$", s)
         if m_head:
@@ -939,7 +1326,6 @@ def _unwrap_full_inline_wrappers(inner_html: str) -> Tuple[str, str, List[Tuple[
         wtag = m_wrap.group(1)
         wattrs = m_wrap.group(2)
         interior = m_wrap.group(3)
-        # Verify the opening tag wasn't closed prematurely before the final </wtag>
         close_tok = f"</{wtag.lower()}>"
         open_tok_re = re.compile(rf"<{wtag}\b", re.IGNORECASE)
         if open_tok_re.search(interior) and interior.lower().count(close_tok) != len(open_tok_re.findall(interior)):
@@ -952,35 +1338,158 @@ def _unwrap_full_inline_wrappers(inner_html: str) -> Tuple[str, str, List[Tuple[
     return "".join(leading_imgs), s, wrappers
 
 
-def _render_dom_inner_html(orig_inner: str, translated_plain_or_md: str) -> str:
+def _reattach_missing_id_anchors(rendered: str, preserved_anchors: Sequence[Tuple[str, str]]) -> str:
+    """Re-attach any original id/xml:id/name inline anchor tags lost during rendering."""
+    if not preserved_anchors:
+        return rendered
+    present_ids = set(_extract_element_ids_from_fragment(rendered))
+    for m in _ATTR_NAME_RE.finditer(rendered):
+        val = html.unescape(m.group(2)).strip()
+        if val:
+            present_ids.add(val)
+    missing_tags: List[str] = []
+    for id_val, empty_tag in preserved_anchors:
+        if id_val not in present_ids:
+            missing_tags.append(empty_tag)
+            present_ids.add(id_val)
+    if missing_tags:
+        return "".join(missing_tags) + rendered
+    return rendered
+
+
+def _render_pre_inner_html(orig_inner: str, item: Dict[str, Any]) -> str:
+    """Render a <pre> block while preserving an outer <code> wrapper if present."""
+    code_text = item["text"] if item["kind"] == "code" else item["text"]
+    escaped = html.escape(code_text, quote=False)
+    m_code = re.match(r"(?is)^(\s*<code(?:\s[^>]*)?>)(.*)(</code>\s*)$", orig_inner)
+    if m_code:
+        return f"{m_code.group(1)}{escaped}{m_code.group(3)}"
+    return escaped
+
+
+def _render_dom_inner_html(
+    orig_inner: str,
+    translated_plain_or_md: str,
+    asset_pool: Optional[Tuple[Dict[str, List[Tuple[str, bool, str]]], Dict[str, str], str]] = None,
+    preserve_ids: bool = True,
+) -> str:
     """Render translated inline content inside preserved leading ornament & inline wrappers."""
     leading, core_orig, wrappers = _unwrap_full_inline_wrappers(orig_inner)
-    rendered = _inline_md_to_xhtml(translated_plain_or_md, orig_inner=core_orig)
+    lead_ws = orig_inner[: len(orig_inner) - len(orig_inner.lstrip())] if not leading and orig_inner != orig_inner.lstrip() else ""
+    trail_ws = orig_inner[len(orig_inner.rstrip()) :] if orig_inner != orig_inner.rstrip() else ""
+    rendered = _inline_md_to_xhtml(translated_plain_or_md, orig_inner=core_orig, asset_pool=asset_pool)
+    if preserve_ids:
+        preserved_anchors = _extract_preserved_id_anchors(core_orig)
+        rendered = _reattach_missing_id_anchors(rendered, preserved_anchors)
     for wtag, wattrs in reversed(wrappers):
         rendered = f"<{wtag}{wattrs}>{rendered}</{wtag}>"
-    return f"{leading}{rendered}"
+    return f"{lead_ws}{leading}{rendered}{trail_ws}"
+
+
+def _inspect_anchor_lines(md_text: str) -> Dict[str, Any]:
+    """
+    Scan Markdown outside fenced code blocks for valid <!-- @bN --> anchors
+    and malformed @b comments. Returns structured diagnostics.
+    """
+    valid_anchors: List[Tuple[int, int]] = []  # (line_no, anchor_idx)
+    malformed: List[Tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line_no, line in enumerate(md_text.splitlines(), 1):
+        s = line.strip()
+        m_f = re.match(r"^(`{3,}|~{3,})", s)
+        if m_f:
+            marker = m_f.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+        m_ok = re.match(r"^\s*<!--\s*@b(\d+)\s*-->\s*$", line)
+        if m_ok:
+            valid_anchors.append((line_no, int(m_ok.group(1))))
+            continue
+        if "@b" in line and "<!--" in line:
+            malformed.append((line_no, line.strip()[:80]))
+            continue
+        if re.search(r"<!--\s*@b\b", line, re.IGNORECASE):
+            malformed.append((line_no, line.strip()[:80]))
+
+    seen: Set[int] = set()
+    duplicates: List[int] = []
+    for _ln, idx in valid_anchors:
+        if idx in seen and idx not in duplicates:
+            duplicates.append(idx)
+        seen.add(idx)
+
+    indices = [idx for _ln, idx in valid_anchors]
+    out_of_order = indices != sorted(indices)
+    return {
+        "valid_anchors": valid_anchors,
+        "indices": indices,
+        "duplicates": duplicates,
+        "malformed": malformed,
+        "out_of_order": out_of_order,
+    }
 
 
 def _parse_anchored_md_segments(md_text: str) -> Tuple[bool, List[Tuple[Optional[int], List[Dict[str, Any]]]]]:
-    """Parse <!-- @bN --> anchored Markdown into ordered (block_idx, items) pairs."""
-    if not _BLOCK_ANCHOR_RE.search(md_text):
+    """
+    Parse <!-- @bN --> anchored Markdown into ordered (block_idx, items) pairs.
+    Fails closed (raises ValueError) on malformed, duplicate, or out-of-order anchors,
+    or stray prose before the first anchor when anchored mode is detected.
+    """
+    info = _inspect_anchor_lines(md_text)
+    if info["malformed"]:
+        ln, snippet = info["malformed"][0]
+        raise ValueError(f"Malformed block anchor on line {ln}: {snippet}")
+    if not info["valid_anchors"]:
         return False, [(None, _parse_md_blocks_for_dom(md_text))]
+    if info["duplicates"]:
+        raise ValueError(f"Duplicate block anchor(s) detected: {['@b' + str(d) for d in info['duplicates']]}")
+    if info["out_of_order"]:
+        raise ValueError(f"Out-of-order block anchors detected: {['@b' + str(d) for d in info['indices']]}")
 
     segments: List[Tuple[Optional[int], List[str]]] = []
     current_idx: Optional[int] = None
     buf: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     for line in md_text.splitlines():
-        m = re.match(r"^\s*<!--\s*@b(\d+)\s*-->\s*$", line)
-        if m:
-            if current_idx is not None or any(ln.strip() for ln in buf):
-                segments.append((current_idx, buf))
-            current_idx = int(m.group(1))
-            buf = []
-        else:
+        s = line.strip()
+        m_f = re.match(r"^(`{3,}|~{3,})", s)
+        if m_f:
+            marker = m_f.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
             buf.append(line)
+            continue
+        if not in_fence:
+            m = re.match(r"^\s*<!--\s*@b(\d+)\s*-->\s*$", line)
+            if m:
+                if current_idx is None:
+                    if any(ln.strip() for ln in buf):
+                        raise ValueError("Unexpected content before first block anchor")
+                else:
+                    segments.append((current_idx, buf))
+                current_idx = int(m.group(1))
+                buf = []
+                continue
+        buf.append(line)
 
-    if current_idx is not None or any(ln.strip() for ln in buf):
+    if current_idx is not None:
         segments.append((current_idx, buf))
 
     parsed_segments: List[Tuple[Optional[int], List[Dict[str, Any]]]] = []
@@ -989,90 +1498,144 @@ def _parse_anchored_md_segments(md_text: str) -> Tuple[bool, List[Tuple[Optional
     return True, parsed_segments
 
 
-def _clone_block_html(blk: Dict[str, Any], item: Dict[str, Any]) -> str:
+def _clone_block_html(
+    blk: Dict[str, Any],
+    item: Dict[str, Any],
+    asset_pool: Optional[Tuple[Dict[str, List[Tuple[str, bool, str]]], Dict[str, str], str]] = None,
+) -> str:
     """Build a sibling XHTML element for split paragraphs while keeping XML IDs unique."""
     tag = blk["tag"]
+    rendered = _inline_md_to_xhtml(item["text"], asset_pool=asset_pool)
+    if tag == "inline_fragment":
+        return f"\n<p>{rendered}</p>"
     if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
         open_tag, close_tag = "<p>", "</p>"
     else:
-        open_tag = (
-            re.sub(r'\s*\bid\s*=\s*(["\']).*?\1', "", blk["open_tag"])
-            if "id=" in blk["open_tag"]
-            else blk["open_tag"]
-        )
+        open_tag = re.sub(r"""\s*\b(?:xml:)?id\s*=\s*(["']).*?\1""", "", blk["open_tag"])
+        open_tag = re.sub(r"""\s*\bepub:type\s*=\s*(["'])pagebreak\1""", "", open_tag)
         close_tag = blk["close_tag"]
-    return f"\n{open_tag}{_inline_md_to_xhtml(item['text'])}{close_tag}"
+    return f"\n{open_tag}{rendered}{close_tag}"
 
 
 def _align_unanchored_span(
     slot_blocks: Sequence[Dict[str, Any]],
     t_items: Sequence[Dict[str, Any]],
     edits: List[Tuple[int, int, str]],
+    frag_titles: Dict[str, str],
 ) -> None:
-    """Align unanchored DOM slots and translated Markdown items in-place safely."""
+    """
+    Align unanchored DOM slots and translated Markdown items in-place safely.
+    Fails closed when translated items are fewer than DOM slots instead of
+    silently deleting source XHTML blocks.
+    """
     n_slots = len(slot_blocks)
     n_trans = len(t_items)
     if n_slots == 0:
         return
+    if n_trans < n_slots:
+        raise ValueError(
+            f"Unanchored EPUB block count mismatch: expected at least {n_slots} block(s), got {n_trans} "
+            "(refusing to delete missing XHTML blocks silently)"
+        )
 
-    for idx in range(min(n_slots, n_trans)):
+    for idx in range(n_slots):
         blk = slot_blocks[idx]
-        new_inner = _render_dom_inner_html(blk["inner_html"], t_items[idx]["text"])
+        if blk["tag"] == "pre":
+            new_inner = _render_pre_inner_html(blk["inner_html"], t_items[idx])
+        else:
+            _, core_orig, _ = _unwrap_full_inline_wrappers(blk["inner_html"])
+            asset_pool = _extract_orig_inline_assets(core_orig) if core_orig else ({}, {}, "<sup>")
+            new_inner = _render_dom_inner_html(blk["inner_html"], t_items[idx]["text"], asset_pool=asset_pool)
+        if blk.get("open_tag"):
+            plain_lbl = _strip_inline_markdown(t_items[idx]["text"]).strip()
+            for xid in _extract_element_ids_from_fragment(blk["open_tag"]):
+                if plain_lbl:
+                    frag_titles[xid] = plain_lbl
         if idx == n_slots - 1 and n_trans > n_slots:
-            extra_html_parts = [_clone_block_html(blk, extra_item) for extra_item in t_items[n_slots:]]
+            _, core_orig, _ = _unwrap_full_inline_wrappers(blk["inner_html"])
+            tail_pool = _extract_orig_inline_assets(core_orig) if core_orig else ({}, {}, "<sup>")
+            extra_html_parts = [_clone_block_html(blk, extra_item, asset_pool=tail_pool) for extra_item in t_items[n_slots:]]
             edits.append((blk["inner_start"], blk["inner_end"], new_inner))
             edits.append((blk["outer_end"], blk["outer_end"], "".join(extra_html_parts)))
         else:
             edits.append((blk["inner_start"], blk["inner_end"], new_inner))
 
-    if n_trans < n_slots:
-        for idx in range(n_trans, n_slots):
-            blk = slot_blocks[idx]
-            if blk["tag"] in {"td", "th"}:
-                edits.append((blk["inner_start"], blk["inner_end"], ""))
-            else:
-                edits.append((blk["outer_start"], blk["outer_end"], ""))
+
+def _record_block_frag_titles(blk: Dict[str, Any], first_item_text: str, frag_titles: Dict[str, str]) -> None:
+    """Record element-id -> translated label mappings for fragment-aware TOC updates."""
+    plain_lbl = _strip_inline_markdown(first_item_text).strip()
+    if not plain_lbl:
+        return
+    if blk.get("open_tag"):
+        for xid in _extract_element_ids_from_fragment(blk["open_tag"]):
+            frag_titles[xid] = plain_lbl
+    for id_val, _tag in _extract_preserved_id_anchors(blk.get("inner_html", "")):
+        if blk["tag"] in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            frag_titles.setdefault(id_val, plain_lbl)
 
 
 def _inject_translated_blocks_into_xhtml(
     raw_xhtml: str,
     chunk_entries: Sequence[Tuple[Optional[int], Optional[int], str]],
-) -> Tuple[str, Optional[str]]:
+) -> Tuple[str, Optional[str], Dict[str, str]]:
     """
     Apply translated chunks surgically onto the original XHTML spine file while
     preserving every layout container, class, id, stylesheet link, inline anchor, and ornament.
-    Uses <!-- @bN --> block anchors when present to lock blocks against paragraph splits/merges.
+    Fails closed on malformed, duplicate, missing, out-of-range, out-of-order, or empty anchors.
+    Returns (rebuilt_xhtml, chapter_title, titles_by_element_id).
     """
-    blocks = _find_xhtml_translatable_blocks(raw_xhtml)
+    blocks = _find_xhtml_translatable_blocks(raw_xhtml, strict_structure=True)
     translated_heading: Optional[str] = None
+    frag_titles: Dict[str, str] = {}
     edits: List[Tuple[int, int, str]] = []
 
     if not blocks:
-        return raw_xhtml, None
+        return raw_xhtml, None, frag_titles
 
     if len(chunk_entries) == 1 and chunk_entries[0][0] is None:
         normalized_entries = [(0, len(blocks), chunk_entries[0][2])]
     else:
-        normalized_entries = [
-            (
-                0 if b_start is None else b_start,
-                len(blocks) if b_end is None else min(len(blocks), b_end),
-                md_text,
-            )
-            for b_start, b_end, md_text in chunk_entries
-        ]
+        normalized_entries = []
+        for b_start, b_end, md_text in chunk_entries:
+            s_idx = 0 if b_start is None else int(b_start)
+            e_idx = len(blocks) if b_end is None else int(b_end)
+            if s_idx < 0 or e_idx > len(blocks) or s_idx >= e_idx:
+                raise ValueError(
+                    f"EPUB block range [{s_idx}, {e_idx}) is out of bounds for {len(blocks)} extracted block(s)"
+                )
+            normalized_entries.append((s_idx, e_idx, md_text))
 
+    used_block_indices: Set[int] = set()
     for b_start, b_end, md_text in normalized_entries:
         slot_blocks = blocks[b_start:b_end]
         if not slot_blocks:
             continue
+        for gi in range(b_start, b_end):
+            if gi in used_block_indices:
+                raise ValueError(f"Overlapping EPUB block range covering @b{gi}")
+            used_block_indices.add(gi)
 
         is_anchored, segments = _parse_anchored_md_segments(md_text)
         if is_anchored:
+            expected_range = set(range(b_start, b_end))
             by_anchor: Dict[int, List[Dict[str, Any]]] = {}
             for a_idx, seg_items in segments:
-                target_idx = b_start if a_idx is None else a_idx
-                by_anchor.setdefault(target_idx, []).extend(seg_items)
+                if a_idx is None:
+                    raise ValueError("Missing anchor identifier in anchored EPUB chunk")
+                if a_idx not in expected_range:
+                    raise ValueError(
+                        f"Anchor @b{a_idx} is out of expected range [@b{b_start}..@b{b_end - 1}]"
+                    )
+                if a_idx in by_anchor:
+                    raise ValueError(f"Duplicate anchor @b{a_idx}")
+                by_anchor[a_idx] = seg_items
+
+            missing = sorted(expected_range - set(by_anchor.keys()))
+            if missing:
+                raise ValueError(
+                    f"Missing required EPUB block anchor(s): {['@b' + str(m) for m in missing]} "
+                    "(refusing to delete source XHTML blocks silently)"
+                )
 
             if translated_heading is None:
                 for _k, seg_items in segments:
@@ -1092,22 +1655,34 @@ def _inject_translated_blocks_into_xhtml(
                 blk = blocks[global_idx]
                 items = by_anchor.get(global_idx, [])
                 if not items:
-                    if blk["tag"] in {"td", "th"}:
-                        edits.append((blk["inner_start"], blk["inner_end"], ""))
-                    else:
-                        edits.append((blk["outer_start"], blk["outer_end"], ""))
+                    raise ValueError(
+                        f"Empty translated segment for EPUB anchor @b{global_idx} "
+                        "(refusing to delete source XHTML block silently)"
+                    )
+                _record_block_frag_titles(blk, items[0]["text"], frag_titles)
+                if blk["tag"] == "pre":
+                    new_inner = _render_pre_inner_html(blk["inner_html"], items[0])
+                    edits.append((blk["inner_start"], blk["inner_end"], new_inner))
+                    if len(items) > 1:
+                        extra_html_parts = [_clone_block_html(blk, extra_item) for extra_item in items[1:]]
+                        edits.append((blk["outer_end"], blk["outer_end"], "".join(extra_html_parts)))
                     continue
 
-                new_inner = _render_dom_inner_html(blk["inner_html"], items[0]["text"])
+                _, core_orig, _ = _unwrap_full_inline_wrappers(blk["inner_html"])
+                shared_pool = _extract_orig_inline_assets(core_orig) if core_orig else ({}, {}, "<sup>")
+                new_inner = _render_dom_inner_html(blk["inner_html"], items[0]["text"], asset_pool=shared_pool)
                 edits.append((blk["inner_start"], blk["inner_end"], new_inner))
                 if len(items) > 1:
-                    extra_html_parts = [_clone_block_html(blk, extra_item) for extra_item in items[1:]]
+                    extra_html_parts = [
+                        _clone_block_html(blk, extra_item, asset_pool=shared_pool)
+                        for extra_item in items[1:]
+                    ]
                     edits.append((blk["outer_end"], blk["outer_end"], "".join(extra_html_parts)))
             continue
 
         t_items = segments[0][1] if segments else []
         if not t_items:
-            continue
+            raise ValueError("Translated EPUB chunk has no content blocks")
 
         if translated_heading is None:
             for item in t_items:
@@ -1125,26 +1700,29 @@ def _inject_translated_blocks_into_xhtml(
             prev_b, prev_t = 0, 0
             for bh_idx, th_idx in zip(blk_h, t_h):
                 if bh_idx > prev_b or th_idx > prev_t:
-                    _align_unanchored_span(slot_blocks[prev_b:bh_idx], t_items[prev_t:th_idx], edits)
+                    _align_unanchored_span(slot_blocks[prev_b:bh_idx], t_items[prev_t:th_idx], edits, frag_titles)
                 h_blk = slot_blocks[bh_idx]
+                _record_block_frag_titles(h_blk, t_items[th_idx]["text"], frag_titles)
+                _, core_orig, _ = _unwrap_full_inline_wrappers(h_blk["inner_html"])
+                h_pool = _extract_orig_inline_assets(core_orig) if core_orig else ({}, {}, "<sup>")
                 edits.append((
                     h_blk["inner_start"],
                     h_blk["inner_end"],
-                    _render_dom_inner_html(h_blk["inner_html"], t_items[th_idx]["text"]),
+                    _render_dom_inner_html(h_blk["inner_html"], t_items[th_idx]["text"], asset_pool=h_pool),
                 ))
                 prev_b = bh_idx + 1
                 prev_t = th_idx + 1
             if prev_b < len(slot_blocks) or prev_t < len(t_items):
-                _align_unanchored_span(slot_blocks[prev_b:], t_items[prev_t:], edits)
+                _align_unanchored_span(slot_blocks[prev_b:], t_items[prev_t:], edits, frag_titles)
         else:
-            _align_unanchored_span(slot_blocks, t_items, edits)
+            _align_unanchored_span(slot_blocks, t_items, edits, frag_titles)
 
     out_xhtml = raw_xhtml
     for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
         out_xhtml = out_xhtml[:start] + replacement + out_xhtml[end:]
 
     if translated_heading:
-        esc_title = html.escape(translated_heading)
+        esc_title = html.escape(_strip_inline_markdown(translated_heading))
         out_xhtml = re.sub(
             r"(?is)(<head\b[^>]*>.*?<title\b[^>]*>)(.*?)(</title>.*?</head>)",
             lambda m: f"{m.group(1)}{esc_title}{m.group(3)}",
@@ -1152,28 +1730,49 @@ def _inject_translated_blocks_into_xhtml(
             count=1,
         )
 
-    return out_xhtml, translated_heading
+    return out_xhtml, translated_heading, frag_titles
+
+
+def _resolve_epub_href_and_fragment(base_file: str, rel_href: str) -> Tuple[str, str]:
+    """Normalize an EPUB archive-relative link target and return (normalized_path, fragment)."""
+    parts = rel_href.split("#", 1)
+    raw_file = unquote(parts[0].strip())
+    fragment = unquote(parts[1].strip()) if len(parts) > 1 else ""
+    if not raw_file:
+        return base_file, fragment
+    base_dir = posixpath.dirname(base_file)
+    resolved = posixpath.normpath(posixpath.join(base_dir, raw_file) if base_dir else raw_file)
+    return resolved, fragment
 
 
 def _resolve_epub_href(base_file: str, rel_href: str) -> str:
     """Normalize an EPUB archive-relative link target (without fragment)."""
-    clean_ref = unquote(rel_href.split("#", 1)[0].strip())
-    base_dir = posixpath.dirname(base_file)
-    return posixpath.normpath(posixpath.join(base_dir, clean_ref) if base_dir else clean_ref)
+    resolved, _frag = _resolve_epub_href_and_fragment(base_file, rel_href)
+    return resolved
 
 
-def _localize_ncx_xml(raw_ncx: str, ncx_path: str, title_by_href: Dict[str, str]) -> str:
-    """Replace TOC labels in toc.ncx in-place when pointing to translated spine files."""
+def _localize_ncx_xml(
+    raw_ncx: str,
+    ncx_path: str,
+    title_by_href: Dict[str, str],
+    titles_by_frag: Optional[Dict[Tuple[str, str], str]] = None,
+) -> str:
+    """Replace TOC labels in toc.ncx in-place, preserving distinct #fragment targets."""
+    frag_map = titles_by_frag or {}
+
     def _replace_navpoint(match: re.Match) -> str:
         block = match.group(0)
         m_src = re.search(r'(?is)<content\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']', block)
         if not m_src:
             return block
-        resolved = _resolve_epub_href(ncx_path, m_src.group(1))
-        new_label = title_by_href.get(resolved)
+        resolved, frag = _resolve_epub_href_and_fragment(ncx_path, html.unescape(m_src.group(1)).strip())
+        if frag:
+            new_label = frag_map.get((resolved, frag))
+        else:
+            new_label = title_by_href.get(resolved)
         if not new_label:
             return block
-        esc = html.escape(new_label)
+        esc = html.escape(_strip_inline_markdown(new_label))
         return re.sub(
             r"(?is)(<navLabel\b[^>]*>\s*<text\b[^>]*>)(.*?)(</text>)",
             lambda lm: f"{lm.group(1)}{esc}{lm.group(3)}",
@@ -1184,18 +1783,28 @@ def _localize_ncx_xml(raw_ncx: str, ncx_path: str, title_by_href: Dict[str, str]
     return re.sub(r"(?is)<navPoint\b[^>]*>.*?</navPoint>", _replace_navpoint, raw_ncx)
 
 
-def _localize_nav_xhtml(raw_nav: str, nav_path: str, title_by_href: Dict[str, str]) -> str:
-    """Replace <a href="..."> labels in EPUB 3 nav.xhtml in-place."""
+def _localize_nav_xhtml(
+    raw_nav: str,
+    nav_path: str,
+    title_by_href: Dict[str, str],
+    titles_by_frag: Optional[Dict[Tuple[str, str], str]] = None,
+) -> str:
+    """Replace <a href="..."> labels in EPUB 3 nav.xhtml in-place, preserving #fragment targets."""
+    frag_map = titles_by_frag or {}
+
     def _replace_anchor(match: re.Match) -> str:
         open_a, inner, close_a = match.group(1), match.group(2), match.group(3)
-        m_href = re.search(r'\bhref\s*=\s*["\']([^"\']+)["\']', open_a, re.IGNORECASE)
+        m_href = _ATTR_HREF_RE.search(open_a)
         if not m_href:
             return match.group(0)
-        resolved = _resolve_epub_href(nav_path, m_href.group(1))
-        new_label = title_by_href.get(resolved)
+        resolved, frag = _resolve_epub_href_and_fragment(nav_path, html.unescape(m_href.group(2)).strip())
+        if frag:
+            new_label = frag_map.get((resolved, frag))
+        else:
+            new_label = title_by_href.get(resolved)
         if not new_label:
             return match.group(0)
-        return f"{open_a}{_render_dom_inner_html(inner, new_label)}{close_a}"
+        return f"{open_a}{_render_dom_inner_html(inner, new_label, preserve_ids=False)}{close_a}"
 
     return re.sub(r"(?is)(<a\b[^>]*>)(.*?)(</a>)", _replace_anchor, raw_nav)
 
@@ -1220,6 +1829,142 @@ def _localize_opf_xml(raw_opf: str, lang: str, explicit_title: Optional[str]) ->
     return out
 
 
+def _collect_xml_ids_strict(xml_bytes: bytes, label: str) -> List[str]:
+    """Parse XML bytes strictly and return all id/xml:id values (rejects duplicate IDs)."""
+    root = ET.fromstring(xml_bytes)
+    ids: List[str] = []
+    seen: Set[str] = set()
+    dups: List[str] = []
+    for elem in root.iter():
+        for attr_k in ("id", "{http://www.w3.org/XML/1998/namespace}id"):
+            val = elem.attrib.get(attr_k)
+            if val:
+                if val in seen:
+                    dups.append(val)
+                seen.add(val)
+                ids.append(val)
+    if dups:
+        raise ValueError(f"Duplicate XML id(s) in rebuilt {label}: {sorted(set(dups))}")
+    return ids
+
+
+def _collect_xhtml_asset_refs(raw_xhtml: str) -> Tuple[Set[str], Set[str]]:
+    """Return (img_srcs, anchor_hrefs) appearing in an XHTML body."""
+    body_m = re.search(r"(?is)<body\b[^>]*>(.*)</body>", raw_xhtml)
+    scope = body_m.group(1) if body_m else raw_xhtml
+    img_srcs = {html.unescape(m.group(2)).strip() for m in re.finditer(r"(?is)<img\b([^>]*)/?>", scope) for m in [_ATTR_SRC_RE.search(m.group(1))] if m}
+    a_hrefs = {html.unescape(m.group(2)).strip() for m in re.finditer(r"(?is)<a\b([^>]*)>", scope) for m in [_ATTR_HREF_RE.search(m.group(1))] if m}
+    return img_srcs, a_hrefs
+
+
+def _validate_epub_archive_integrity(
+    epub_path: Path,
+    template_epub: Optional[Path] = None,
+    modified_hrefs: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """
+    Reopen and validate an exported EPUB archive before replacing the destination.
+    Verifies ZIP CRC, mimetype, container/OPF, retained template files, XML well-formedness,
+    unique XML IDs, zero leaked @bN anchors, preserved ids/images/hrefs, and internal TOC fragments.
+    """
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        bad_member = zf.testzip()
+        if bad_member is not None:
+            raise ValueError(f"Corrupt EPUB ZIP member: {bad_member}")
+        infolist = zf.infolist()
+        if not infolist or infolist[0].filename != "mimetype":
+            raise ValueError("EPUB violation: first archive entry must be 'mimetype'")
+        if infolist[0].compress_type != zipfile.ZIP_STORED:
+            raise ValueError("EPUB violation: 'mimetype' must be stored uncompressed (ZIP_STORED)")
+        if zf.read("mimetype") != b"application/epub+zip":
+            raise ValueError("EPUB violation: 'mimetype' content mismatch")
+
+        names = set(zf.namelist())
+        if "META-INF/container.xml" not in names:
+            raise ValueError("EPUB violation: missing META-INF/container.xml")
+        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+        opf_rel = None
+        for elem in c_root.iter():
+            if elem.tag.endswith("rootfile") and elem.attrib.get("full-path"):
+                opf_rel = elem.attrib["full-path"]
+                break
+        if not opf_rel or opf_rel not in names:
+            raise ValueError("EPUB violation: container.xml does not point to an existing OPF file")
+        ET.fromstring(zf.read(opf_rel))
+
+        epub_info = _read_epub_manifest_info(zf)
+        nav_path = epub_info.get("nav_path")
+        ncx_path = epub_info.get("ncx_path")
+        if nav_path and nav_path in names:
+            _collect_xml_ids_strict(zf.read(nav_path), nav_path)
+        if ncx_path and ncx_path in names:
+            ET.fromstring(zf.read(ncx_path))
+
+        ids_by_href: Dict[str, Set[str]] = {}
+        for href in modified_hrefs:
+            if href not in names:
+                raise ValueError(f"EPUB integrity error: missing modified spine file {href}")
+            raw_bytes = zf.read(href)
+            ids = _collect_xml_ids_strict(raw_bytes, href)
+            ids_by_href[href] = set(ids)
+            raw_txt = raw_bytes.decode("utf-8", errors="strict")
+            if _BLOCK_ANCHOR_RE.search(raw_txt):
+                raise ValueError(f"EPUB integrity error: leaked <!-- @bN --> anchor in {href}")
+
+        if template_epub is not None and template_epub.is_file():
+            with zipfile.ZipFile(template_epub, "r") as src_zf:
+                src_names = set(src_zf.namelist())
+                dropped = sorted(src_names - names)
+                if dropped:
+                    raise ValueError(f"EPUB integrity error: dropped template archive entry(ies): {dropped[:5]}")
+                for href in modified_hrefs:
+                    if href not in src_names:
+                        continue
+                    orig_txt = src_zf.read(href).decode("utf-8", errors="replace")
+                    new_txt = zf.read(href).decode("utf-8", errors="replace")
+                    orig_ids: Set[str] = set()
+                    try:
+                        orig_ids = set(_collect_xml_ids_strict(src_zf.read(href), f"template:{href}"))
+                    except Exception:
+                        orig_ids = set(_extract_element_ids_from_fragment(orig_txt))
+                    new_ids = ids_by_href.get(href, set())
+                    missing_ids = sorted(orig_ids - new_ids)
+                    if missing_ids:
+                        raise ValueError(
+                            f"EPUB integrity error: lost XML id(s) in {href}: {missing_ids[:10]}"
+                        )
+                    orig_imgs, orig_hrefs = _collect_xhtml_asset_refs(orig_txt)
+                    new_imgs, new_hrefs = _collect_xhtml_asset_refs(new_txt)
+                    missing_imgs = sorted(orig_imgs - new_imgs)
+                    if missing_imgs:
+                        raise ValueError(
+                            f"EPUB integrity error: lost image reference(s) in {href}: {missing_imgs[:5]}"
+                        )
+                    missing_hrefs = sorted(orig_hrefs - new_hrefs)
+                    if missing_hrefs:
+                        raise ValueError(
+                            f"EPUB integrity error: lost link/footnote reference(s) in {href}: {missing_hrefs[:5]}"
+                        )
+
+        # Validate internal #fragment links pointing to modified XHTML files
+        for toc_file in (nav_path, ncx_path):
+            if not toc_file or toc_file not in names:
+                continue
+            toc_txt = zf.read(toc_file).decode("utf-8", errors="replace")
+            for m_ref in re.finditer(r"""(?i)\b(?:href|src)\s*=\s*(["'])([^"']+#[^"']+)\1""", toc_txt):
+                target_file, frag = _resolve_epub_href_and_fragment(toc_file, m_ref.group(2))
+                if target_file in ids_by_href and frag and frag not in ids_by_href[target_file]:
+                    raise ValueError(
+                        f"EPUB integrity error: broken TOC fragment '{m_ref.group(2)}' in {toc_file}"
+                    )
+
+        return {
+            "entries": len(names),
+            "modified_checked": len(modified_hrefs),
+            "valid": True,
+        }
+
+
 def rebuild_epub_preserving_layout(
     template_epub: Path,
     out_path: Path,
@@ -1229,54 +1974,88 @@ def rebuild_epub_preserving_layout(
 ) -> None:
     """
     Rebuild an EPUB from `template_epub`, preserving CSS, fonts, images, OPF structure,
-    and XHTML DOM design/classes byte-for-byte while substituting translated text.
+    and XHTML DOM design/classes while substituting translated text.
+    Reopens and validates the candidate EPUB before atomically replacing `out_path`.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(template_epub, "r") as src_zf:
-        epub_info = _read_epub_manifest_info(src_zf)
-        nav_path = epub_info.get("nav_path")
-        ncx_path = epub_info.get("ncx_path")
-        opf_path = epub_info.get("opf_path")
+    tmp_path: Optional[Path] = None
+    try:
+        with zipfile.ZipFile(template_epub, "r") as src_zf:
+            src_names = set(src_zf.namelist())
+            epub_info = _read_epub_manifest_info(src_zf)
+            nav_path = epub_info.get("nav_path")
+            ncx_path = epub_info.get("ncx_path")
+            opf_path = epub_info.get("opf_path")
 
-        title_by_href: Dict[str, str] = {}
-        updated_files: Dict[str, bytes] = {}
+            title_by_href: Dict[str, str] = {}
+            titles_by_frag: Dict[Tuple[str, str], str] = {}
+            updated_files: Dict[str, bytes] = {}
+            modified_hrefs: List[str] = []
 
-        for href, entries in chunks_by_href.items():
-            if href not in src_zf.namelist():
-                continue
-            raw_xhtml = src_zf.read(href).decode("utf-8", errors="replace")
-            sorted_entries = sorted(entries, key=lambda item: (item[0] is None, item[0] or 0))
-            rebuilt_xhtml, ch_title = _inject_translated_blocks_into_xhtml(raw_xhtml, sorted_entries)
-            updated_files[href] = rebuilt_xhtml.encode("utf-8")
-            if ch_title:
-                title_by_href[href] = ch_title
+            for href, entries in chunks_by_href.items():
+                if href not in src_names:
+                    raise ValueError(f"EPUB template missing referenced spine file: {href}")
+                raw_xhtml = src_zf.read(href).decode("utf-8", errors="replace")
+                sorted_entries = sorted(entries, key=lambda item: (item[0] is None, item[0] or 0))
+                rebuilt_xhtml, ch_title, frag_map = _inject_translated_blocks_into_xhtml(raw_xhtml, sorted_entries)
+                updated_files[href] = rebuilt_xhtml.encode("utf-8")
+                modified_hrefs.append(href)
+                if ch_title:
+                    title_by_href[href] = ch_title
+                for fid, ft in frag_map.items():
+                    titles_by_frag[(href, fid)] = ft
 
-        if ncx_path and ncx_path in src_zf.namelist() and title_by_href:
-            raw_ncx = src_zf.read(ncx_path).decode("utf-8", errors="replace")
-            updated_files[ncx_path] = _localize_ncx_xml(raw_ncx, ncx_path, title_by_href).encode("utf-8")
+            if ncx_path and ncx_path in src_names and (title_by_href or titles_by_frag):
+                raw_ncx = src_zf.read(ncx_path).decode("utf-8", errors="replace")
+                updated_files[ncx_path] = _localize_ncx_xml(raw_ncx, ncx_path, title_by_href, titles_by_frag).encode("utf-8")
 
-        if nav_path and nav_path in src_zf.namelist() and title_by_href:
-            raw_nav = src_zf.read(nav_path).decode("utf-8", errors="replace")
-            updated_files[nav_path] = _localize_nav_xhtml(raw_nav, nav_path, title_by_href).encode("utf-8")
+            if nav_path and nav_path in src_names and (title_by_href or titles_by_frag):
+                raw_nav = src_zf.read(nav_path).decode("utf-8", errors="replace")
+                updated_files[nav_path] = _localize_nav_xhtml(raw_nav, nav_path, title_by_href, titles_by_frag).encode("utf-8")
 
-        if opf_path and opf_path in src_zf.namelist():
-            raw_opf = src_zf.read(opf_path).decode("utf-8", errors="replace")
-            updated_files[opf_path] = _localize_opf_xml(raw_opf, lang, explicit_title).encode("utf-8")
+            if opf_path and opf_path in src_names:
+                raw_opf = src_zf.read(opf_path).decode("utf-8", errors="replace")
+                updated_files[opf_path] = _localize_opf_xml(raw_opf, lang, explicit_title).encode("utf-8")
 
-        infolist = src_zf.infolist()
-        with zipfile.ZipFile(out_path, "w") as dst_zf:
-            dst_zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
-            for item in infolist:
-                if item.filename == "mimetype":
-                    continue
-                payload = updated_files.get(item.filename, src_zf.read(item.filename))
-                dst_zf.writestr(item.filename, payload, compress_type=zipfile.ZIP_DEFLATED)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(out_path.parent),
+                prefix=f".{out_path.name}.",
+                suffix=".epub.tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = Path(tf.name)
+
+            infolist = src_zf.infolist()
+            with zipfile.ZipFile(tmp_path, "w") as dst_zf:
+                dst_zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                for item in infolist:
+                    if item.filename == "mimetype":
+                        continue
+                    payload = updated_files.get(item.filename, src_zf.read(item.filename))
+                    dst_zf.writestr(item.filename, payload, compress_type=zipfile.ZIP_DEFLATED)
+
+        _validate_epub_archive_integrity(tmp_path, template_epub=template_epub, modified_hrefs=modified_hrefs)
+        os.replace(str(tmp_path), str(out_path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
 
 
 # ---------------------------------------------------------------------------
 # PDF Extraction, Plain-TXT Rendering & EPUB Writing
 # ---------------------------------------------------------------------------
 
+_PAGE_NUM_LABELED_RE = re.compile(
+    r"^\s*(?:[-–—]\s*\d{1,5}\s*[-–—]|(?:page|trang)\s+\d+(?:\s*(?:/|of|trên)\s*\d+)?)\s*$",
+    re.IGNORECASE,
+)
+_BARE_PAGE_NUM_RE = re.compile(r"^\s*(\d{1,5})\s*$")
 _PAGE_NUM_RE = re.compile(
     r"^\s*(?:[-–—]\s*\d{1,5}\s*[-–—]|\d{1,5}|(?:page|trang)\s+\d+(?:\s*(?:/|of|trên)\s*\d+)?)\s*$",
     re.IGNORECASE,
@@ -1296,8 +2075,40 @@ def _normalize_pdf_edge(line: str) -> str:
     return s
 
 
+def _detect_corroborated_bare_page_numbers(pages: Sequence[str]) -> Set[Tuple[int, str]]:
+    """
+    Identify (page_index, edge_slot) pairs where a bare numeric margin line ('top' or 'bot')
+    is corroborated by a sequential page-number progression across at least 2 pages.
+    """
+    corroborated: Set[Tuple[int, str]] = set()
+    for slot in ("top", "bot"):
+        candidates: List[Tuple[int, int]] = []  # (page_idx, number_val)
+        for p_idx, page in enumerate(pages):
+            non_empty = [ln.strip() for ln in page.splitlines() if ln.strip()]
+            if not non_empty:
+                continue
+            edge_line = non_empty[0] if slot == "top" else (non_empty[-1] if len(non_empty) > 1 else "")
+            if not edge_line:
+                continue
+            m = _BARE_PAGE_NUM_RE.match(edge_line)
+            if m:
+                candidates.append((p_idx, int(m.group(1))))
+        if len(candidates) < 2:
+            continue
+        # Offset (num - page_idx) appearing >= 2 times proves sequential numbering (e.g., 1,2,3 or 10,11,12)
+        offsets = Counter(num - p_idx for p_idx, num in candidates)
+        valid_offsets = {off for off, cnt in offsets.items() if cnt >= 2}
+        for p_idx, num in candidates:
+            if (num - p_idx) in valid_offsets:
+                corroborated.add((p_idx, slot))
+    return corroborated
+
+
 def _strip_pdf_running_chrome(pages: List[str]) -> List[str]:
-    """Strip standalone page numbers and static or dynamic running headers/footers."""
+    """
+    Strip standalone page numbers (margins only, bare digits require sequence evidence)
+    and static/dynamic running headers/footers while preserving standalone numbers in body prose.
+    """
     page_edge_lines: List[List[str]] = []
     for p in pages:
         stripped = [ln.strip() for ln in p.splitlines() if ln.strip()]
@@ -1345,9 +2156,10 @@ def _strip_pdf_running_chrome(pages: List[str]) -> List[str]:
                 if cnt >= 3:
                     repeated_norms.add(norm_txt)
 
+    corroborated_bare = _detect_corroborated_bare_page_numbers(pages)
     cleaned_pages: List[str] = []
     preserved_first_chapter_norms: set = set()
-    for page in pages:
+    for p_idx, page in enumerate(pages):
         raw_lines = page.splitlines()
         non_empty_indices = [idx for idx, ln in enumerate(raw_lines) if ln.strip()]
         top_idx = non_empty_indices[0] if non_empty_indices else -1
@@ -1359,16 +2171,26 @@ def _strip_pdf_running_chrome(pages: List[str]) -> List[str]:
             if not s:
                 kept.append("")
                 continue
-            if _PAGE_NUM_RE.match(s) or s in repeated_exact:
-                continue
-            if idx in (top_idx, bot_idx) and len(s) <= 90:
-                norm = _normalize_pdf_edge(s)
-                if norm in repeated_norms:
-                    is_pure_chapter = bool(_CHAPTER_LINE_RE.match(s)) and not _PDF_EDGE_SEP_NUM_RE.search(s)
-                    if is_pure_chapter and norm not in preserved_first_chapter_norms:
-                        preserved_first_chapter_norms.add(norm)
-                    else:
+            is_top = idx == top_idx
+            is_bot = idx == bot_idx
+            is_edge = is_top or is_bot
+
+            if is_edge:
+                if _PAGE_NUM_LABELED_RE.match(s):
+                    continue
+                if _BARE_PAGE_NUM_RE.match(s):
+                    if (is_top and (p_idx, "top") in corroborated_bare) or (is_bot and (p_idx, "bot") in corroborated_bare):
                         continue
+                if s in repeated_exact:
+                    continue
+                if len(s) <= 90:
+                    norm = _normalize_pdf_edge(s)
+                    if norm in repeated_norms:
+                        is_pure_chapter = bool(_CHAPTER_LINE_RE.match(s)) and not _PDF_EDGE_SEP_NUM_RE.search(s)
+                        if is_pure_chapter and norm not in preserved_first_chapter_norms:
+                            preserved_first_chapter_norms.add(norm)
+                        else:
+                            continue
             kept.append(raw_line.rstrip())
         cleaned_pages.append("\n".join(kept).strip())
     return cleaned_pages
@@ -1583,10 +2405,24 @@ def _extract_pdf_text_stdlib(pdf_path: Path) -> List[str]:
     return extracted_pages
 
 
-def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[str, int]]]:
-    """Extract (pages_text, toc_entries) from a PDF using best available engine."""
+def _extract_pdf_pages_toc_and_diagnostics(
+    pdf_path: Path,
+) -> Tuple[List[str], List[Tuple[str, int]], Dict[str, Any]]:
+    """Extract (pages_text, toc_entries, diagnostics) from a PDF using best available engine."""
     toc_entries: List[Tuple[str, int]] = []
     pages: List[str] = []
+    uncertainties: List[str] = []
+
+    def _diag(engine: str, confidence: str, extra_notes: Sequence[str] = ()) -> Dict[str, Any]:
+        notes = list(uncertainties) + list(extra_notes)
+        return {
+            "source_pdf": str(pdf_path.name),
+            "engine": engine,
+            "extraction_confidence": confidence,
+            "layout_preserved": False,
+            "toc_found": bool(toc_entries),
+            "uncertainties": notes,
+        }
 
     # Engine 1: PyMuPDF (fitz)
     try:
@@ -1605,11 +2441,12 @@ def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[st
                 toc_entries = []
             pages = [page.get_text("text") or "" for page in doc]
             if any(p.strip() for p in pages):
-                return pages, toc_entries
+                return pages, toc_entries, _diag("pymupdf", "high")
     except ImportError:
         pass
     except Exception:
         pages = []
+        uncertainties.append("pymupdf extraction failed; fell back to alternate engine")
 
     # Engine 2: pdfplumber
     try:
@@ -1617,22 +2454,31 @@ def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[st
         with pdfplumber.open(str(pdf_path)) as pdf:
             pages = [(p.extract_text() or "") for p in pdf.pages]
         if any(p.strip() for p in pages):
-            return pages, toc_entries
+            return pages, toc_entries, _diag(
+                "pdfplumber",
+                "high",
+                ["PDF bookmarks/TOC unavailable without PyMuPDF; sectioning uses heading heuristics"],
+            )
     except ImportError:
         pass
     except Exception:
         pages = []
+        uncertainties.append("pdfplumber extraction failed; fell back to alternate engine")
 
     # Engine 3: pdfminer.high_level
     try:
         from pdfminer.high_level import extract_text as pdfminer_extract  # type: ignore
         raw = pdfminer_extract(str(pdf_path)) or ""
         if raw.strip():
-            return [p for p in raw.split("\x0c") if p.strip()], toc_entries
+            return [p for p in raw.split("\x0c") if p.strip()], toc_entries, _diag(
+                "pdfminer",
+                "medium",
+                ["pdfminer fallback used; complex table/multi-column layout is not guaranteed"],
+            )
     except ImportError:
         pass
     except Exception:
-        pass
+        uncertainties.append("pdfminer extraction failed; fell back to alternate engine")
 
     # Engine 4: pypdf / PyPDF2
     for mod_name in ("pypdf", "PyPDF2"):
@@ -1641,11 +2487,16 @@ def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[st
             reader = mod.PdfReader(str(pdf_path))
             pages = [(page.extract_text() or "") for page in reader.pages]
             if any(p.strip() for p in pages):
-                return pages, toc_entries
+                return pages, toc_entries, _diag(
+                    mod_name,
+                    "medium",
+                    [f"{mod_name} fallback used; layout/columns/footnotes are not guaranteed"],
+                )
         except ImportError:
             continue
         except Exception:
             pages = []
+            uncertainties.append(f"{mod_name} extraction failed; fell back to alternate engine")
 
     # Engine 5: CLI fallbacks (pdftotext / mutool)
     if shutil.which("pdftotext"):
@@ -1655,9 +2506,13 @@ def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[st
                 capture_output=True, text=True, check=True,
             )
             if res.stdout.strip():
-                return [p for p in res.stdout.split("\x0c") if p.strip()], toc_entries
+                return [p for p in res.stdout.split("\x0c") if p.strip()], toc_entries, _diag(
+                    "pdftotext",
+                    "medium",
+                    ["pdftotext CLI fallback used; visual styling and embedded metadata are not preserved"],
+                )
         except subprocess.SubprocessError:
-            pass
+            uncertainties.append("pdftotext fallback failed; fell back to alternate engine")
     if shutil.which("mutool"):
         try:
             res = subprocess.run(
@@ -1665,12 +2520,30 @@ def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[st
                 capture_output=True, text=True, check=True,
             )
             if res.stdout.strip():
-                return [res.stdout], toc_entries
+                return [res.stdout], toc_entries, _diag(
+                    "mutool",
+                    "low",
+                    ["mutool fallback collapsed pages into a single stream; page-boundary accuracy is reduced"],
+                )
         except subprocess.SubprocessError:
-            pass
+            uncertainties.append("mutool fallback failed; fell back to stdlib extractor")
 
-    # Engine 6: Pure stdlib stream extractor
+    # Engine 6: Pure stdlib stream extractor (low-confidence best-effort fallback)
     pages = _extract_pdf_text_stdlib(pdf_path)
+    return pages, toc_entries, _diag(
+        "stdlib",
+        "low",
+        [
+            "Pure stdlib PDF stream fallback used (no PyMuPDF/pdfplumber/pypdf/pdftotext installed); "
+            "page tree ordering, ToUnicode CMap fonts, CID/Unicode text, tables, and multi-column layout "
+            "are NOT guaranteed. Manual review recommended."
+        ],
+    )
+
+
+def _extract_pdf_pages_and_toc(pdf_path: Path) -> Tuple[List[str], List[Tuple[str, int]]]:
+    """Extract (pages_text, toc_entries) from a PDF using best available engine."""
+    pages, toc_entries, _diag = _extract_pdf_pages_toc_and_diagnostics(pdf_path)
     return pages, toc_entries
 
 
@@ -1732,9 +2605,9 @@ def _join_pdf_pages_for_reflow(page_bodies: Sequence[str]) -> str:
     return "".join(parts)
 
 
-def _extract_pdf_units(pdf_path: Path) -> List[Tuple[str, str, str]]:
-    """Extract structured (source_location, title, normalized_markdown_text) units from a PDF."""
-    pages, toc_entries = _extract_pdf_pages_and_toc(pdf_path)
+def _extract_pdf_units_with_diagnostics(pdf_path: Path) -> Tuple[List[Tuple[str, str, str]], Dict[str, Any]]:
+    """Extract (units, diagnostics) from a PDF while recording explicit fallback uncertainty."""
+    pages, toc_entries, diag = _extract_pdf_pages_toc_and_diagnostics(pdf_path)
     cleaned_pages = _strip_pdf_running_chrome(pages)
     page_bodies, footnotes_per_page = _extract_pdf_page_footnotes(cleaned_pages)
     combined = _join_pdf_pages_for_reflow(page_bodies)
@@ -1744,10 +2617,13 @@ def _extract_pdf_units(pdf_path: Path) -> List[Tuple[str, str, str]]:
             "(it may be an image-only scan requiring OCR first)."
         )
 
+    diag["page_count"] = len(pages)
+    diag["footnote_count"] = sum(len(fns) for fns in footnotes_per_page)
+
     reflowed = _reflow_pdf_text(combined)
     sections = _split_markdown_sections(reflowed, pdf_path.name)
     if len(sections) >= 2:
-        return _attach_footnotes_to_units(sections, page_bodies, footnotes_per_page)
+        return _attach_footnotes_to_units(sections, page_bodies, footnotes_per_page), diag
 
     # If heading heuristic found <= 1 section but PDF TOC bookmarks exist, split by TOC page ranges
     valid_toc: List[Tuple[str, int]] = []
@@ -1778,7 +2654,7 @@ def _extract_pdf_units(pdf_path: Path) -> List[Tuple[str, str, str]]:
                 body_out = body if body.lstrip().startswith("#") else f"# {title}\n\n{body}"
                 toc_units.append((f"{pdf_path.name}#pp.{start_p + 1}-{end_p}", title, body_out))
         if toc_units:
-            return toc_units
+            return toc_units, diag
 
     # Last fallback: group pages into balanced sections (~2500 words or 10 pages max per unit)
     if len(page_bodies) > 10 and count_words(reflowed) > 2500:
@@ -1806,9 +2682,15 @@ def _extract_pdf_units(pdf_path: Path) -> List[Tuple[str, str, str]]:
                 body_str += "\n\n" + "\n\n".join(buf_fns)
             page_units.append((f"{pdf_path.name}#pp.{start_p}-{len(page_bodies)}", title, body_str))
         if page_units:
-            return page_units
+            return page_units, diag
 
-    return _attach_footnotes_to_units([(pdf_path.name, pdf_path.stem, reflowed)], page_bodies, footnotes_per_page)
+    return _attach_footnotes_to_units([(pdf_path.name, pdf_path.stem, reflowed)], page_bodies, footnotes_per_page), diag
+
+
+def _extract_pdf_units(pdf_path: Path) -> List[Tuple[str, str, str]]:
+    """Extract structured (source_location, title, normalized_markdown_text) units from a PDF."""
+    units, _diag = _extract_pdf_units_with_diagnostics(pdf_path)
+    return units
 
 
 def _strip_inline_markdown(text: str) -> str:
@@ -1915,11 +2797,18 @@ def _extract_orig_inline_assets(orig_inner: str) -> Tuple[Dict[str, List[Tuple[s
     return links_by_href, imgs_by_src, sup_open_default
 
 
-def _inline_md_to_xhtml(text: str, orig_inner: str = "") -> str:
+def _inline_md_to_xhtml(
+    text: str,
+    orig_inner: str = "",
+    asset_pool: Optional[Tuple[Dict[str, List[Tuple[str, bool, str]]], Dict[str, str], str]] = None,
+) -> str:
     """Escape HTML and render Markdown inline spans while preserving original <a>/<sup>/<img> attrs."""
-    links_by_href, imgs_by_src, sup_open_default = (
-        _extract_orig_inline_assets(orig_inner) if orig_inner else ({}, {}, "<sup>")
-    )
+    if asset_pool is not None:
+        links_by_href, imgs_by_src, sup_open_default = asset_pool
+    else:
+        links_by_href, imgs_by_src, sup_open_default = (
+            _extract_orig_inline_assets(orig_inner) if orig_inner else ({}, {}, "<sup>")
+        )
     tokens: List[str] = []
 
     def _stash(rendered_html: str) -> str:
@@ -1947,7 +2836,14 @@ def _inline_md_to_xhtml(text: str, orig_inner: str = "") -> str:
             # Exclamation mark immediately preceding a footnote or cross-reference link
             return "!" + m.group(0)[1:]
         if src in imgs_by_src:
-            return _stash(imgs_by_src[src])
+            img_tag = imgs_by_src[src]
+            if alt:
+                esc_alt = html.escape(alt, quote=True)
+                if _ATTR_ALT_RE.search(img_tag):
+                    img_tag = _ATTR_ALT_RE.sub(lambda _am: f'alt="{esc_alt}"', img_tag, count=1)
+                else:
+                    img_tag = img_tag[:-2] + f' alt="{esc_alt}"/>'
+            return _stash(img_tag)
         return _stash(
             f'<img src="{html.escape(src, quote=True)}" alt="{html.escape(alt, quote=True)}"/>'
         )
@@ -2194,15 +3090,38 @@ def write_epub_book(
         "</container>\n"
     )
 
-    with zipfile.ZipFile(out_path, "w") as zf:
-        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
-        zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
-        zf.writestr("OEBPS/style.css", css_text, compress_type=zipfile.ZIP_DEFLATED)
-        zf.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
-        zf.writestr("OEBPS/toc.ncx", toc_ncx, compress_type=zipfile.ZIP_DEFLATED)
-        zf.writestr("OEBPS/content.opf", content_opf, compress_type=zipfile.ZIP_DEFLATED)
-        for arc_name, content in chapter_files:
-            zf.writestr(arc_name, content, compress_type=zipfile.ZIP_DEFLATED)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".epub.tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+        with zipfile.ZipFile(tmp_path, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/style.css", css_text, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/toc.ncx", toc_ncx, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("OEBPS/content.opf", content_opf, compress_type=zipfile.ZIP_DEFLATED)
+            for arc_name, content in chapter_files:
+                zf.writestr(arc_name, content, compress_type=zipfile.ZIP_DEFLATED)
+        _validate_epub_archive_integrity(
+            tmp_path,
+            template_epub=None,
+            modified_hrefs=[arc for arc, _c in chapter_files],
+        )
+        os.replace(str(tmp_path), str(out_path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -2362,19 +3281,38 @@ def read_csv_rows(path: Path, expected_header: List[str]) -> List[Dict[str, str]
         return rows
 
 
+def read_csv_header_and_rows(path: Path) -> Tuple[List[str], List[Dict[str, str]]]:
+    """Read a UTF-8 CSV returning (actual_header, raw_rows) without dropping columns."""
+    if not path.is_file():
+        return [], []
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            return [], []
+        header = [str(col) for col in reader.fieldnames]
+        rows: List[Dict[str, str]] = []
+        for raw in reader:
+            cleaned = {col: (raw.get(col) or "").strip() for col in header}
+            if any(cleaned.values()):
+                rows.append(cleaned)
+        return header, rows
+
+
 def write_csv_rows(path: Path, header: List[str], rows: List[Dict[str, str]]) -> None:
-    """Write rows to a UTF-8 (no BOM) RFC 4180 CSV file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=header, lineterminator="\n")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({col: row.get(col, "") for col in header})
+    """Write rows atomically to a UTF-8 (no BOM) RFC 4180 CSV file."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=header, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({col: row.get(col, "") for col in header})
+    _atomic_write_text(path, buf.getvalue(), encoding="utf-8")
 
 
 def glossary_key(row: Dict[str, str]) -> Tuple[str, str]:
     """Canonical deduplication key for glossary rows."""
-    return (row.get("term", "").strip().lower(), row.get("context", "").strip().lower())
+    def normalized(value: str) -> str:
+        return " ".join(unicodedata.normalize("NFC", value).split()).lower()
+    return normalized(row.get("term", "")), normalized(row.get("context", ""))
 
 
 def resolve_memory_path(
@@ -2470,97 +3408,84 @@ def _is_project_specific_glossary_row(row: Dict[str, str]) -> bool:
     return any(tag in notes for tag in ("[no-promote]", "project-only", "story-specific"))
 
 
-def sync_evidence_ledgers(workspace: Path) -> Dict[str, int]:
-    """
-    Bidirectionally bridge Phase 3 evidence records between JSONL (evidence-ledger.jsonl)
-    and d-research v3.3 37-column CSV (evidence-ledger.csv) by claim_id.
-    """
-    jsonl_path = workspace / "evidence-ledger.jsonl"
-    csv_path = workspace / "evidence-ledger.csv"
-
-    csv_rows = read_csv_rows(csv_path, D_RESEARCH_LEDGER_37_HEADER) if csv_path.is_file() else []
-    csv_by_id: Dict[str, int] = {}
-    for idx, r in enumerate(csv_rows):
-        cid = r.get("claim_id", "").strip()
-        if cid:
-            csv_by_id[cid] = idx
-
-    jsonl_records: List[Dict[str, Any]] = []
-    jsonl_ids: Set[str] = set()
-    if jsonl_path.is_file():
-        for raw_line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = raw_line.strip()
-            if not s:
+def _read_jsonl_objects(path: Path) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    if path.is_file():
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
                 continue
             try:
-                obj = json.loads(s)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                jsonl_records.append(obj)
-                cid = str(obj.get("claim_id", "")).strip()
-                if cid:
-                    jsonl_ids.add(cid)
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON in {path.name} line {n}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"{path.name} line {n} must be a JSON object")
+            records.append(obj)
+    return records
 
+
+def sync_evidence_ledgers(workspace: Path, *, dry_run: bool = False) -> Dict[str, Any]:
+    """Validate both exact inputs before bridging, preserving provenance and no-op bytes."""
+    jsonl_path = _resolve_inside_workspace(workspace, "evidence-ledger.jsonl", "ledger")
+    csv_path = _resolve_inside_workspace(workspace, "evidence-ledger.csv", "ledger")
+    csv_rows: List[Dict[str, str]] = []
+    if csv_path.is_file():
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if tuple(reader.fieldnames or []) not in D_RESEARCH_ACCEPTED_HEADERS:
+                raise ValueError("Unsupported evidence-ledger.csv header")
+            for n, row in enumerate(reader, 2):
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError(f"Invalid evidence-ledger.csv row width at line {n}")
+                csv_rows.append(dict(row))
+    jsonl_records = _read_jsonl_objects(jsonl_path)
+    # JSONL has a distinct schema shape; never infer its format from key order.
+    findings = validate_ledger(csv_rows) + validate_ledger(jsonl_records, record_format="jsonl")
+    errors = [f["message"] for f in findings if f["severity"] == "error"]
+    if errors:
+        raise ValueError("; ".join(errors))
+    def string_fields(obj: Dict[str, Any]) -> Dict[str, str]:
+        result: Dict[str, str] = {}
+        for key, value in obj.items():
+            if value is None:
+                result[key] = ""
+            elif isinstance(value, str):
+                result[key] = value
+            else:
+                raise ValueError(f"Non-string evidence field {key}")
+        return result
+    csv_by_id = {r["claim_id"].strip(): r for r in csv_rows}
+    jsonl_by_id = {str(r["claim_id"]).strip(): string_fields(r) for r in jsonl_records}
+    for cid in set(csv_by_id) & set(jsonl_by_id):
+        left, right = csv_by_id[cid], jsonl_by_id[cid]
+        for key in set(left) & set(right):
+            if left[key] and right[key] and left[key] != right[key]:
+                raise ValueError(f"Conflicting evidence record {cid}, field {key}")
     added_to_csv = 0
     added_to_jsonl = 0
-    next_seq = len(csv_rows) + 1
-
-    for obj in jsonl_records:
-        cid = str(obj.get("claim_id", "")).strip()
-        if not cid:
-            cid = f"C{next_seq:03d}"
-            next_seq += 1
-        if cid in csv_by_id:
-            continue
-        row = {col: str(obj.get(col, "")).strip() for col in D_RESEARCH_LEDGER_37_HEADER}
-        row["claim_id"] = cid
-        if not row["claim"]:
-            row["claim"] = row["evidence"] or row["source_title"] or row["sub_question"]
-        if not row["record_type"]:
-            row["record_type"] = "claim"
-        if not row["source_access_class"]:
-            row["source_access_class"] = "standard_public"
-        if not row["subject_class"]:
-            row["subject_class"] = "unknown"
-        if not row["purpose_category"]:
-            row["purpose_category"] = "general_research"
-        if not row["policy_tier"]:
-            row["policy_tier"] = "R0"
-        if not row["data_sensitivity"]:
-            row["data_sensitivity"] = "public"
-        if not row["discovery_disposition"]:
-            row["discovery_disposition"] = "evidence"
-        if not row["reporting_disposition"]:
-            row["reporting_disposition"] = "main_findings"
-        if not row["redaction_class"]:
-            row["redaction_class"] = "none"
-        csv_by_id[cid] = len(csv_rows)
-        csv_rows.append(row)
-        added_to_csv += 1
-
-    for r in csv_rows:
-        cid = r.get("claim_id", "").strip()
-        if not cid or cid in jsonl_ids:
-            continue
-        jsonl_records.append({k: v for k, v in r.items() if v})
-        jsonl_ids.add(cid)
-        added_to_jsonl += 1
-
-    if csv_rows or csv_path.is_file():
-        write_csv_rows(csv_path, D_RESEARCH_LEDGER_37_HEADER, csv_rows)
-    if added_to_jsonl > 0:
-        jsonl_path.write_text(
-            "\n".join(json.dumps(rec, ensure_ascii=False) for rec in jsonl_records) + "\n",
-            encoding="utf-8",
-        )
-
-    return {
-        "csv_rows": len(csv_rows),
-        "jsonl_rows": len(jsonl_records),
-        "added_to_csv": added_to_csv,
-        "added_to_jsonl": added_to_jsonl,
-    }
+    for cid, obj in jsonl_by_id.items():
+        if cid not in csv_by_id:
+            row = {col: obj.get(col, "") for col in D_RESEARCH_LEDGER_37_HEADER}
+            csv_rows.append(row)
+            added_to_csv += 1
+    for cid, row in csv_by_id.items():
+        if cid not in jsonl_by_id:
+            jsonl_records.append({k: v for k, v in row.items() if v})
+            added_to_jsonl += 1
+    if added_to_csv:
+        # Signed/grounded source ledgers are not silently rewritten locally.
+        protected = [p for p in workspace.iterdir() if p.name.startswith("evidence-ledger") and
+                     p.name not in {"evidence-ledger.csv", "evidence-ledger.jsonl"}]
+        if protected or (workspace / "grounding-bindings.json").exists():
+            raise ValueError("Ledger append requires re-verification of existing signing or grounding artifacts")
+    if not dry_run:
+        if added_to_csv:
+            write_csv_rows(csv_path, D_RESEARCH_LEDGER_37_HEADER, csv_rows)
+        if added_to_jsonl:
+            _atomic_write_text(jsonl_path, "\n".join(json.dumps(rec, ensure_ascii=False)
+                                                       for rec in jsonl_records) + "\n", encoding="utf-8")
+    return {"csv_rows": len(csv_rows), "jsonl_rows": len(jsonl_records),
+            "added_to_csv": added_to_csv, "added_to_jsonl": added_to_jsonl, "findings": findings}
 
 
 def sync_glossary_ops(
@@ -2576,36 +3501,50 @@ def sync_glossary_ops(
     include_proper_nouns: bool = False,
 ) -> Dict[str, Any]:
     """Perform deterministic Tier-1/Tier-2 glossary seeding, inbox merge, ledger bridge, and guarded promotion."""
-    glossary_path = workspace / "glossary.csv"
-    inbox_path = workspace / "glossary-inbox.jsonl"
+    glossary_path = _resolve_inside_workspace(workspace, "glossary.csv", "glossary")
+    inbox_path = _resolve_inside_workspace(workspace, "glossary-inbox.jsonl", "glossary inbox")
+    conflict_path = _resolve_inside_workspace(workspace, "glossary-conflicts.jsonl", "glossary conflicts")
     memory_path = resolve_memory_path(pack_root, workspace, memory_arg, target_lang)
-
-    if not glossary_path.is_file():
-        write_csv_rows(glossary_path, GLOSSARY_HEADER, [])
-
-    rows = read_csv_rows(glossary_path, GLOSSARY_HEADER)
-    index: Dict[Tuple[str, str], int] = {glossary_key(r): i for i, r in enumerate(rows)}
-
-    seeded_count = 0
-    domain_skipped = 0
-    pruned_unused = 0
-    inbox_added = 0
-    inbox_skipped_dup = 0
-    auto_approved_count = 0
-    promoted_count = 0
-    promoted_skipped_project = 0
-    conflicts: List[Dict[str, str]] = []
-    warnings: List[str] = []
-
-    if seed:
-        if memory_path is None:
-            warnings.append("Could not determine target language for memory seeding.")
-        elif not memory_path.is_file():
-            if memory_arg:
-                raise FileNotFoundError(f"Memory glossary not found: {memory_path}")
-            warnings.append(f"No memory glossary found at {memory_path}; skipped seeding.")
+    if promote and (memory_path is None or memory_path.resolve() == glossary_path.resolve()):
+        raise ValueError("Cannot promote without a distinct memory glossary path.")
+    if seed and memory_arg and memory_path is not None and not memory_path.is_file():
+        raise FileNotFoundError(f"Memory glossary not found: {memory_path}")
+    # Validate all evidence inputs before mutating glossary or memory.
+    sync_evidence_ledgers(workspace, dry_run=True)
+    proposals = _read_jsonl_objects(inbox_path)
+    for n, proposal in enumerate(proposals, 1):
+        if any(v is not None and not isinstance(v, str) for v in proposal.values()):
+            raise ValueError(f"Glossary proposal {n} must contain only string fields")
+        if not (proposal.get("term") or "").strip() or not (proposal.get("preferred_translation") or "").strip():
+            raise ValueError(f"Glossary proposal {n} missing term or preferred_translation")
+    existing_rows = read_csv_rows(glossary_path, GLOSSARY_HEADER) if glossary_path.is_file() else []
+    rows = [dict(r) for r in existing_rows]
+    active_records = _read_jsonl_objects(conflict_path)
+    def conflict_id(record: Dict[str, Any]) -> str:
+        return _sha256_text(json.dumps([glossary_key(record), sorted([
+            record["existing_preferred"], record["incoming_preferred"]]), record.get("scope", "project")],
+            ensure_ascii=False, sort_keys=True))
+    durable: Dict[str, Dict[str, Any]] = {}
+    blocked_keys: Set[Tuple[str, str]] = set()
+    for rec in active_records:
+        if any(not isinstance(rec.get(k), str) or not rec.get(k) for k in ("term", "existing_preferred", "incoming_preferred")):
+            raise ValueError("Malformed glossary-conflicts record")
+        fid = conflict_id(rec)
+        if rec.get("state", "open") == "resolved":
+            current = next((r for r in rows if glossary_key(r) == glossary_key(rec)), None)
+            if not current or current.get("status") != "approved" or current.get("preferred_translation") != rec.get("chosen_preferred"):
+                raise ValueError("Resolved glossary conflict requires matching approved coordinator choice")
         else:
-            mem_rows = read_csv_rows(memory_path, GLOSSARY_HEADER)
+            blocked_keys.add(glossary_key(rec))
+        durable[fid] = dict(rec)
+    seeded_count = domain_skipped = pruned_unused = promoted_count = promoted_skipped_project = 0
+    warnings: List[str] = []
+    mem_rows = read_csv_rows(memory_path, GLOSSARY_HEADER) if memory_path is not None and memory_path.is_file() else []
+    if seed:
+        if memory_path is None or not memory_path.is_file():
+            warnings.append("Memory glossary unavailable; skipped seeding.")
+        else:
+            known = {glossary_key(r): r for r in rows}
             for mr in mem_rows:
                 if mr.get("status", "").lower() != "approved":
                     continue
@@ -2615,142 +3554,91 @@ def sync_glossary_ops(
                 k = glossary_key(mr)
                 if not k[0]:
                     continue
-                if k in index:
+                if k in known:
+                    if known[k].get("preferred_translation") != mr.get("preferred_translation"):
+                        rec = {"term": mr["term"], "context": mr.get("context", ""),
+                               "existing_preferred": known[k]["preferred_translation"],
+                               "incoming_preferred": mr["preferred_translation"], "scope": "seed", "state": "open"}
+                        durable[conflict_id(rec)] = rec
+                        blocked_keys.add(k)
                     continue
-                index[k] = len(rows)
-                rows.append(mr)
+                seeded = dict(mr)
+                seeded["source_location"] = "memory-seed"
+                rows.append(seeded)
+                known[k] = seeded
                 seeded_count += 1
-
-    if inbox_path.is_file():
-        raw_lines = inbox_path.read_text(encoding="utf-8").splitlines()
-        for line_no, raw_line in enumerate(raw_lines, 1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSON in glossary-inbox.jsonl line {line_no}: {exc}") from exc
-            if not isinstance(obj, dict):
-                raise ValueError(f"glossary-inbox.jsonl line {line_no} must be a JSON object")
-
-            term = str(obj.get("term", "")).strip()
-            pref = str(obj.get("preferred_translation", "")).strip()
-            if not term or not pref:
-                raise ValueError(
-                    f"glossary-inbox.jsonl line {line_no} missing required 'term' or 'preferred_translation'"
-                )
-
-            conf_val = (str(obj.get("confidence", "medium")).strip() or "medium").lower()
-            stat_val = (str(obj.get("status", "proposed")).strip() or "proposed").lower()
-            if approve_clean and stat_val == "proposed" and conf_val in {"high", "medium"}:
-                stat_val = "approved"
-                auto_approved_count += 1
-
-            candidate = {
-                "term": term,
-                "preferred_translation": pref,
-                "forbidden_translation": str(obj.get("forbidden_translation", "")).strip(),
-                "term_class": str(obj.get("term_class", "concept")).strip() or "concept",
-                "context": str(obj.get("context", "")).strip(),
-                "source_location": str(obj.get("source_location", "")).strip() or "inbox",
-                "evidence": str(obj.get("evidence", "worker-inbox")).strip() or "worker-inbox",
-                "confidence": conf_val,
-                "status": stat_val,
-                "notes": str(obj.get("notes", "")).strip(),
-            }
-            k = glossary_key(candidate)
-            if k in index:
-                existing = rows[index[k]]
-                if existing["preferred_translation"].strip() != pref:
-                    conflicts.append({
-                        "term": term,
-                        "context": candidate["context"],
-                        "existing_preferred": existing["preferred_translation"],
-                        "incoming_preferred": pref,
-                        "line": str(line_no),
-                    })
-                else:
-                    inbox_skipped_dup += 1
-            else:
-                index[k] = len(rows)
-                rows.append(candidate)
-                inbox_added += 1
-
-    if approve_clean:
-        conflict_terms = {(c["term"].lower(), c["context"].lower()) for c in conflicts}
-        for r in rows:
-            if (
-                r.get("status", "").lower() == "proposed"
-                and r.get("confidence", "").lower() in {"high", "medium"}
-                and glossary_key(r) not in conflict_terms
-            ):
-                r["status"] = "approved"
-                auto_approved_count += 1
-
     if filter_to_source:
         corpus = _collect_source_corpus(workspace)
         if not corpus:
             warnings.append("No scanned source_chunks/ found; skipped --filter-to-source pruning.")
         else:
-            filtered_rows: List[Dict[str, str]] = []
+            kept = []
             for r in rows:
-                is_mem_seed = r.get("source_location", "").strip().lower() == "memory-seed"
-                term_val = r.get("term", "").strip()
-                if is_mem_seed and term_val and not _phrase_pattern(term_val).search(corpus):
+                if r.get("source_location", "").lower() == "memory-seed" and r.get("term") and not _phrase_pattern(r["term"]).search(corpus):
                     pruned_unused += 1
-                    continue
-                filtered_rows.append(r)
-            rows = filtered_rows
-
-    write_csv_rows(glossary_path, GLOSSARY_HEADER, rows)
-
+                else:
+                    kept.append(r)
+            rows = kept
+    plan = plan_glossary_sync(rows, proposals, domain=domain, policy={
+        "approve_clean": approve_clean, "include_proper_nouns": include_proper_nouns,
+        "blocked_keys": blocked_keys,
+    })
+    failures = [f["message"] for f in plan["findings"] if f["severity"] == "error"]
+    if failures:
+        raise ValueError("; ".join(failures))
+    rows = plan["rows"]
+    conflicts = list(plan["conflicts"])
+    for rec in conflicts:
+        opened = {**rec, "state": "open"}
+        fid = conflict_id(opened)
+        if fid not in durable or durable[fid].get("state") == "resolved":
+            durable[fid] = opened
+    promoted_rows = list(mem_rows)
     if promote:
-        if memory_path is None:
-            raise ValueError("Cannot --promote without target language or --memory path.")
-        mem_rows = read_csv_rows(memory_path, GLOSSARY_HEADER) if memory_path.is_file() else []
-        mem_index: Dict[Tuple[str, str], int] = {glossary_key(r): i for i, r in enumerate(mem_rows)}
-        for r in rows:
-            if r.get("status", "").lower() == "approved" and r.get("confidence", "").lower() == "high":
-                if not include_proper_nouns and _is_project_specific_glossary_row(r):
-                    promoted_skipped_project += 1
-                    continue
-                k = glossary_key(r)
-                if not k[0]:
-                    continue
-                if k in mem_index:
-                    existing_mem = mem_rows[mem_index[k]]
-                    if existing_mem["preferred_translation"].strip() != r["preferred_translation"].strip():
-                        conflicts.append({
-                            "term": r["term"],
-                            "context": r["context"],
-                            "existing_preferred": existing_mem["preferred_translation"],
-                            "incoming_preferred": r["preferred_translation"],
-                            "scope": "promote",
-                        })
-                    continue
-                mem_index[k] = len(mem_rows)
-                mem_rows.append(r)
-                promoted_count += 1
-        write_csv_rows(memory_path, GLOSSARY_HEADER, mem_rows)
-
+        mem_index: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
+        for r in mem_rows:
+            mem_index.setdefault(glossary_key(r), []).append(r)
+        promotable_keys = {glossary_key(r) for r in plan["promotable"]}
+        promoted_skipped_project = sum(
+            r.get("status") == "approved" and r.get("confidence") == "high" and
+            _is_project_specific_glossary_row(r) and glossary_key(r) not in promotable_keys for r in rows)
+        for r in plan["promotable"]:
+            key = glossary_key(r)
+            prior = mem_index.get(key, [])
+            if prior:
+                for mem in prior:
+                    if mem["preferred_translation"] != r["preferred_translation"]:
+                        rec = {"term": r["term"], "context": r.get("context", ""),
+                               "existing_preferred": mem["preferred_translation"],
+                               "incoming_preferred": r["preferred_translation"], "scope": "promote", "state": "open"}
+                        fid = conflict_id(rec)
+                        if fid not in durable or durable[fid].get("state") == "resolved":
+                            durable[fid] = rec
+                        conflicts.append(rec)
+                        for row in rows:
+                            if glossary_key(row) == key:
+                                row["status"] = "needs-review"
+                continue
+            promoted_rows.append(dict(r))
+            mem_index[key] = [r]
+            promoted_count += 1
+    records = list(durable.values())
+    if records != active_records:
+        _atomic_write_text(conflict_path, "\n".join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in records) + "\n", encoding="utf-8")
+    if rows != existing_rows or not glossary_path.is_file():
+        write_csv_rows(glossary_path, GLOSSARY_HEADER, rows)
+    if promote and promoted_count:
+        write_csv_rows(memory_path, GLOSSARY_HEADER, promoted_rows)
     ledger_sync = sync_evidence_ledgers(workspace)
-
     return {
         "glossary_path": str(glossary_path),
         "memory_path": str(memory_path) if memory_path else None,
-        "total_project_rows": len(rows),
-        "seeded": seeded_count,
-        "domain_skipped": domain_skipped,
-        "pruned_unused": pruned_unused,
-        "inbox_added": inbox_added,
-        "inbox_duplicates_skipped": inbox_skipped_dup,
-        "auto_approved": auto_approved_count,
-        "promoted": promoted_count,
-        "promoted_skipped_project_specific": promoted_skipped_project,
-        "ledger_sync": ledger_sync,
-        "conflicts": conflicts,
-        "warnings": warnings,
+        "total_project_rows": len(rows), "seeded": seeded_count, "domain_skipped": domain_skipped,
+        "pruned_unused": pruned_unused, "inbox_added": plan["added"],
+        "inbox_duplicates_skipped": plan["skipped_duplicates"], "auto_approved": len(plan["auto_approved"]),
+        "promoted": promoted_count, "promoted_skipped_project_specific": promoted_skipped_project,
+        "ledger_sync": ledger_sync, "conflicts": conflicts, "warnings": warnings,
+        "findings": plan["findings"], "conflict_path": str(conflict_path),
     }
 
 
@@ -2807,71 +3695,102 @@ def _populate_dossier_text(text: str, source_lang: str, target_lang: str) -> str
 
 def cmd_init(args: argparse.Namespace, pack_root: Path) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
+    source_raw = str(args.source)
+    source_path = Path(source_raw).expanduser().resolve()
+    force = bool(getattr(args, "force", False))
+
+    if workspace.exists() and not workspace.is_dir():
+        print(f"Error: workspace path exists and is not a directory: {workspace}", file=sys.stderr)
+        return 1
+    if source_path.is_file() and _same_resolved_path(workspace, source_path):
+        print(f"Error: workspace path cannot equal source file: {source_path}", file=sys.stderr)
+        return 1
+
     workspace.mkdir(parents=True, exist_ok=True)
     for sub in ("output", "summaries", "proposals"):
         (workspace / sub).mkdir(parents=True, exist_ok=True)
 
     templates_dir = pack_root / "templates"
     copied_templates: List[str] = []
-    for name in TEMPLATE_FILES:
-        dest = workspace / name
-        src = templates_dir / name
-        if src.is_file():
-            shutil.copyfile(src, dest)
+    preserved_files: List[str] = []
+
+    with _file_lock(workspace / ".book-ops.lock"):
+        for name in TEMPLATE_FILES:
+            dest = workspace / name
+            if dest.exists() and not force:
+                preserved_files.append(name)
+                continue
+            src = templates_dir / name
+            if src.is_file():
+                _atomic_copy_file(src, dest)
+            else:
+                _atomic_write_text(dest, FALLBACK_TEMPLATES[name], encoding="utf-8")
+            copied_templates.append(name)
+
+        for jsonl_name in ("glossary-inbox.jsonl", "evidence-ledger.jsonl"):
+            p = workspace / jsonl_name
+            if not p.exists():
+                _atomic_write_text(p, "", encoding="utf-8")
+            else:
+                preserved_files.append(jsonl_name)
+
+        csv_ledger = workspace / "evidence-ledger.csv"
+        if not csv_ledger.exists():
+            write_csv_rows(csv_ledger, D_RESEARCH_LEDGER_37_HEADER, [])
         else:
-            dest.write_text(FALLBACK_TEMPLATES[name], encoding="utf-8")
-        copied_templates.append(name)
+            preserved_files.append("evidence-ledger.csv")
 
-    for jsonl_name in ("glossary-inbox.jsonl", "evidence-ledger.jsonl"):
-        p = workspace / jsonl_name
-        if not p.exists():
-            p.write_text("", encoding="utf-8")
-
-    csv_ledger = workspace / "evidence-ledger.csv"
-    if not csv_ledger.exists():
-        write_csv_rows(csv_ledger, D_RESEARCH_LEDGER_37_HEADER, [])
-
-    cov_path = workspace / "research-coverage.json"
-    if not cov_path.exists():
-        cov_path.write_text(
-            json.dumps({"status": "initialized", "categories": {}, "sources_checked": []}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-    lang_prefix, default_locale = resolve_lang_info(args.target_lang)
-    version = read_pack_version(pack_root)
-    source_lang = args.source_lang or "auto-detect"
-    mode = args.mode or "faithful translation with light transcreation for idioms and dialogue"
-    audience = args.audience or "General readers"
-    domain = getattr(args, "domain", "all") or "all"
-    output_format = getattr(args, "output_format", None)
-    if not output_format and str(args.source).lower().endswith(".pdf"):
-        output_format = "txt, epub"
-
-    brief_path = workspace / "translation-brief.md"
-    brief_text = brief_path.read_text(encoding="utf-8")
-    brief_path.write_text(
-        _populate_brief_text(
-            brief_text, args.source, version, source_lang, args.target_lang,
-            default_locale, audience, mode, output_format=output_format,
-        ),
-        encoding="utf-8",
-    )
-
-    dossier_path = workspace / "research-dossier.md"
-    if dossier_path.is_file():
-        dossier_text = dossier_path.read_text(encoding="utf-8")
-        dossier_path.write_text(_populate_dossier_text(dossier_text, source_lang, args.target_lang), encoding="utf-8")
-
-    if lang_prefix == "vi":
-        style_path = workspace / "style-sheet.md"
-        style_text = style_path.read_text(encoding="utf-8")
-        if "core/locales/vi-VN.md" not in style_text:
-            style_text = style_text.rstrip() + (
-                "\n\n- Locale profile reference: `core/locales/vi-VN.md` "
-                "(Vietnamese pronoun matrix, Hán-Việt vs. native balance, anti-translatorese rules).\n"
+        cov_path = workspace / "research-coverage.json"
+        if not cov_path.exists():
+            _atomic_write_text(
+                cov_path,
+                json.dumps({"status": "initialized", "categories": {}, "sources_checked": []}, indent=2) + "\n",
+                encoding="utf-8",
             )
-            style_path.write_text(style_text, encoding="utf-8")
+        else:
+            preserved_files.append("research-coverage.json")
+
+        lang_prefix, default_locale = resolve_lang_info(args.target_lang)
+        version = read_pack_version(pack_root)
+        source_lang = args.source_lang or "auto-detect"
+        mode = args.mode or "faithful translation with light transcreation for idioms and dialogue"
+        audience = args.audience or "General readers"
+        domain = getattr(args, "domain", "all") or "all"
+        output_format = getattr(args, "output_format", None)
+        if not output_format and source_raw.lower().endswith(".pdf"):
+            output_format = "txt, epub"
+
+        if "translation-brief.md" in copied_templates:
+            brief_path = workspace / "translation-brief.md"
+            brief_text = brief_path.read_text(encoding="utf-8")
+            _atomic_write_text(
+                brief_path,
+                _populate_brief_text(
+                    brief_text, source_raw, version, source_lang, args.target_lang,
+                    default_locale, audience, mode, output_format=output_format,
+                ),
+                encoding="utf-8",
+            )
+
+        if "research-dossier.md" in copied_templates:
+            dossier_path = workspace / "research-dossier.md"
+            if dossier_path.is_file():
+                dossier_text = dossier_path.read_text(encoding="utf-8")
+                _atomic_write_text(
+                    dossier_path,
+                    _populate_dossier_text(dossier_text, source_lang, args.target_lang),
+                    encoding="utf-8",
+                )
+
+        if lang_prefix == "vi" and "style-sheet.md" in copied_templates:
+            style_path = workspace / "style-sheet.md"
+            style_text = style_path.read_text(encoding="utf-8")
+            if "core/locales/vi-VN.md" not in style_text:
+                style_text = style_text.rstrip() + (
+                    "\n\n- Locale profile reference: `core/locales/vi-VN.md` "
+                    "(Vietnamese pronoun matrix, Hán-Việt vs. native balance, anti-translatorese rules).\n"
+                )
+                _atomic_write_text(style_path, style_text, encoding="utf-8")
 
     sync_res = sync_glossary_ops(
         pack_root=pack_root,
@@ -2888,6 +3807,8 @@ def cmd_init(args: argparse.Namespace, pack_root: Path) -> int:
         "target_lang": args.target_lang,
         "lang_prefix": lang_prefix,
         "templates_initialized": len(copied_templates),
+        "preserved_files": sorted(set(preserved_files)),
+        "force": force,
         "seeded_glossary_rows": sync_res["seeded"],
         "memory_path": sync_res["memory_path"],
         "warnings": sync_res["warnings"],
@@ -2898,6 +3819,7 @@ def cmd_init(args: argparse.Namespace, pack_root: Path) -> int:
         print(f"Initialized workspace: {workspace}")
         print(f"  Skill version : {version}")
         print(f"  Target lang   : {args.target_lang} (locale {default_locale})")
+        print(f"  Initialized   : {len(copied_templates)}, preserved: {len(result['preserved_files'])}")
         print(f"  Seeded terms  : {sync_res['seeded']} from {sync_res['memory_path']}")
         for w in sync_res["warnings"]:
             print(f"  WARN: {w}")
@@ -2922,7 +3844,8 @@ def _write_converted_txt_and_epub(
 
     chapter_pairs = [(title, body) for _loc, title, body in pdf_units]
     toc_lines = [f"- {title}" for title, _body in chapter_pairs] if len(chapter_pairs) > 1 else None
-    txt_path.write_text(
+    _atomic_write_text(
+        txt_path,
         render_plain_txt(chapter_pairs, toc_lines=toc_lines, title=pdf_path.stem),
         encoding="utf-8",
     )
@@ -2934,20 +3857,22 @@ def _write_converted_txt_and_epub(
     }
 
 
-def _collect_source_units(
+def _collect_source_units_with_diagnostics(
     source_path: Path,
     convert_dir: Optional[Path] = None,
-) -> Tuple[List[Tuple[str, str, str]], List[Dict[str, str]]]:
-    """Return (units, converted_sources) where each unit is (source_location, section_title, text)."""
+) -> Tuple[List[Tuple[str, str, str]], List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Return (units, converted_sources, pdf_diagnostics) for a source file or directory."""
     units: List[Tuple[str, str, str]] = []
     converted_sources: List[Dict[str, str]] = []
+    pdf_diagnostics: List[Dict[str, Any]] = []
 
     def _from_single_file(fp: Path, label: str) -> List[Tuple[str, str, str]]:
         ext = fp.suffix.lower()
         if ext == ".epub":
             return _extract_epub_units(fp)
         if ext == ".pdf":
-            pdf_units = _extract_pdf_units(fp)
+            pdf_units, diag = _extract_pdf_units_with_diagnostics(fp)
+            pdf_diagnostics.append(diag)
             if convert_dir is not None:
                 converted_sources.append(_write_converted_txt_and_epub(fp, pdf_units, convert_dir, stem=fp.stem))
             return pdf_units
@@ -2965,7 +3890,7 @@ def _collect_source_units(
         ext = source_path.suffix.lower()
         if ext not in SUPPORTED_TEXT_EXTS and ext not in {".epub", ".pdf"}:
             raise ValueError(f"Unsupported source file format: {source_path.name}")
-        return _from_single_file(source_path, source_path.name), converted_sources
+        return _from_single_file(source_path, source_path.name), converted_sources, pdf_diagnostics
 
     if source_path.is_dir():
         files = [
@@ -2982,10 +3907,11 @@ def _collect_source_units(
             if ext == ".epub":
                 units.extend(_extract_epub_units(fp))
             elif ext == ".pdf":
-                pdf_units = _extract_pdf_units(fp)
+                pdf_units, diag = _extract_pdf_units_with_diagnostics(fp)
+                pdf_diagnostics.append(diag)
                 if convert_dir is not None:
                     converted_sources.append(
-                        _write_converted_txt_and_epub(fp, pdf_units, convert_dir, stem=fp.stem)
+                        _write_converted_txt_and_epub(fp, pdf_units, convert_dir, stem=slugify_id(fp.relative_to(source_path).with_suffix("").as_posix()))
                     )
                 units.extend(pdf_units)
             else:
@@ -2998,31 +3924,116 @@ def _collect_source_units(
                     continue
                 title = _first_heading_or_fallback(extracted, fp.stem)
                 units.append((rel_label, title, extracted))
-        return units, converted_sources
+        return units, converted_sources, pdf_diagnostics
 
     raise FileNotFoundError(f"Source path not found: {source_path}")
+
+
+def _collect_source_units(
+    source_path: Path,
+    convert_dir: Optional[Path] = None,
+) -> Tuple[List[Tuple[str, str, str]], List[Dict[str, str]]]:
+    """Return (units, converted_sources) where each unit is (source_location, section_title, text)."""
+    units, converted_sources, _pdf_diags = _collect_source_units_with_diagnostics(source_path, convert_dir=convert_dir)
+    return units, converted_sources
+
+
+def _derive_candidate_stem(source_path: Path, src_loc: str, unit_idx: int, part_idx: int, total_parts: int) -> str:
+    """Derive a stable, directory-path-aware chunk ID stem that avoids basename collisions."""
+    if source_path.is_dir():
+        loc_file = src_loc.split("#", 1)[0]
+        rel_p = Path(loc_file)
+        if rel_p.parent != Path("."):
+            base_stem = f"{rel_p.parent.as_posix()}-{rel_p.stem}"
+        else:
+            base_stem = rel_p.stem
+        if "#" in src_loc:
+            frag_part = src_loc.split("#", 1)[1]
+            base_stem = f"{base_stem}-{Path(frag_part).stem}"
+    else:
+        base_stem = f"chunk-{unit_idx:03d}"
+    return base_stem if total_parts == 1 else f"{base_stem}-p{part_idx:02d}"
+
+
+def _allocate_unique_chunk_id(
+    candidate_stem: str,
+    src_loc: str,
+    used_ids_lower: Dict[str, str],
+    part_hint: str = "",
+) -> Tuple[str, bool]:
+    """
+    Allocate a workspace-unique chunk_id (case-insensitive collision-free).
+    When colliding, disambiguate deterministically via a SHA-256 prefix of (src_loc, part_hint).
+    Returns (chunk_id, collided).
+    """
+    base_id = slugify_id(candidate_stem)
+    if base_id.lower() not in used_ids_lower:
+        used_ids_lower[base_id.lower()] = src_loc
+        return base_id, False
+
+    digest = _sha256_text(f"{src_loc}|{part_hint}")[:8]
+    hashed_id = slugify_id(f"{base_id}-{digest}")
+    if hashed_id.lower() not in used_ids_lower:
+        used_ids_lower[hashed_id.lower()] = src_loc
+        return hashed_id, True
+
+    seq = 2
+    while True:
+        alt_id = slugify_id(f"{hashed_id}-{seq}")
+        if alt_id.lower() not in used_ids_lower:
+            used_ids_lower[alt_id.lower()] = src_loc
+            return alt_id, True
+        seq += 1
+
+
+def _extract_manual_high_risk_rows(source_map_path: Path) -> List[str]:
+    """Preserve user-added rows under '## High-Risk Items' across safe re-scans."""
+    if not source_map_path.is_file():
+        return []
+    lines = source_map_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    rows: List[str] = []
+    in_section = False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("## High-Risk Items"):
+            in_section = True
+            continue
+        if in_section and s.startswith("## "):
+            break
+        if in_section and s.startswith("|") and not s.startswith("| ID") and not re.match(r"^\|[\s|-]+\|$", s):
+            rows.append(ln)
+    return rows
 
 
 def cmd_scan(args: argparse.Namespace, pack_root: Path) -> int:
     source_path = Path(args.source).expanduser().resolve()
     workspace = Path(args.workspace).expanduser().resolve()
     max_words = args.max_words
+    force = bool(getattr(args, "force", False))
+    stale_policy = getattr(args, "stale_policy", None)  # None -> auto (error if done/output, else archive)
+
     if max_words <= 0:
         print("Error: --max-words must be positive", file=sys.stderr)
         return 1
     if not source_path.exists():
         print(f"Error: source path does not exist: {source_path}", file=sys.stderr)
         return 1
+    if workspace.exists() and not workspace.is_dir():
+        print(f"Error: workspace path exists and is not a directory: {workspace}", file=sys.stderr)
+        return 1
 
     source_epub_template: Optional[str] = None
     scan_records: List[Dict[str, Any]] = []
     converted_sources: List[Dict[str, str]] = []
+    pdf_diagnostics: List[Dict[str, Any]] = []
 
     if source_path.is_file() and source_path.suffix.lower() == ".epub":
         try:
             workspace.mkdir(parents=True, exist_ok=True)
             template_name = ".source-template.epub"
-            shutil.copy2(source_path, workspace / template_name)
+            template_dest = workspace / template_name
+            if not _same_resolved_path(source_path, template_dest):
+                _atomic_copy_file(source_path, template_dest)
             source_epub_template = template_name
             scan_records = _extract_epub_scan_records(source_path, max_words)
         except Exception as exc:
@@ -3030,7 +4041,7 @@ def cmd_scan(args: argparse.Namespace, pack_root: Path) -> int:
             return 1
     else:
         try:
-            raw_units, converted_sources = _collect_source_units(
+            raw_units, converted_sources, pdf_diagnostics = _collect_source_units_with_diagnostics(
                 source_path,
                 convert_dir=workspace / "converted_source",
             )
@@ -3038,17 +4049,27 @@ def cmd_scan(args: argparse.Namespace, pack_root: Path) -> int:
             print(f"Error scanning source: {exc}", file=sys.stderr)
             return 1
 
+        # Pre-check directory basenames across all units so colliding basenames use path-qualified IDs
+        basename_counts: Counter = Counter()
+        if source_path.is_dir():
+            seen_rel_files: Set[str] = set()
+            for src_loc, _t, _u in raw_units:
+                rel_file = src_loc.split("#", 1)[0]
+                if rel_file not in seen_rel_files:
+                    seen_rel_files.add(rel_file)
+                    basename_counts[Path(rel_file).stem.lower()] += 1
+
         for unit_idx, (src_loc, title, unit_text) in enumerate(raw_units, 1):
             sub_texts = split_unit_by_max_words(unit_text, max_words)
-            base_stem = Path(src_loc.split("#")[0]).stem if source_path.is_dir() else f"chunk-{unit_idx:03d}"
             for part_idx, chunk_text in enumerate(sub_texts, 1):
-                candidate_stem = base_stem if len(sub_texts) == 1 else f"{base_stem}-p{part_idx:02d}"
+                candidate_stem = _derive_candidate_stem(source_path, src_loc, unit_idx, part_idx, len(sub_texts))
                 semantic_unit = title if len(sub_texts) == 1 else f"{title} (Part {part_idx}/{len(sub_texts)})"
                 scan_records.append({
                     "source_location": src_loc,
                     "title": semantic_unit,
                     "text": chunk_text,
                     "candidate_stem": candidate_stem,
+                    "part_hint": f"u{unit_idx}-p{part_idx}",
                     "epub_href": None,
                     "epub_block_start": None,
                     "epub_block_end": None,
@@ -3059,141 +4080,265 @@ def cmd_scan(args: argparse.Namespace, pack_root: Path) -> int:
         return 1
 
     workspace.mkdir(parents=True, exist_ok=True)
-    chunks_dir = workspace / "source_chunks"
-    chunks_dir.mkdir(parents=True, exist_ok=True)
-    (workspace / "output").mkdir(parents=True, exist_ok=True)
+    with _file_lock(workspace / ".book-ops.lock"):
+        chunks_dir = workspace / "source_chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        (workspace / "output").mkdir(parents=True, exist_ok=True)
 
-    used_ids: Dict[str, int] = {}
-    manifest_rows: List[Dict[str, str]] = []
-    meta_chunks: List[Dict[str, Any]] = []
-    structure_rows: List[str] = []
-    prev_chunk_id = ""
-    total_words = 0
+        existing_manifest_path = workspace / "chunk-manifest.csv"
+        existing_rows_by_id: Dict[str, Dict[str, str]] = {}
+        if existing_manifest_path.is_file():
+            for er in read_csv_rows(existing_manifest_path, MANIFEST_HEADER):
+                ecid = er.get("chunk_id", "").strip()
+                if ecid:
+                    existing_rows_by_id[ecid] = er
 
-    for rec_idx, rec in enumerate(scan_records, 1):
-        src_loc = str(rec["source_location"])
-        semantic_unit = str(rec["title"])
-        chunk_text = str(rec["text"])
-        candidate_stem = str(rec.get("candidate_stem") or f"chunk-{rec_idx:03d}")
-        candidate_id = slugify_id(candidate_stem)
-        if candidate_id in used_ids:
-            used_ids[candidate_id] += 1
-            chunk_id = f"{candidate_id}-{used_ids[candidate_id]}"
-        else:
-            used_ids[candidate_id] = 1
-            chunk_id = candidate_id
+        used_ids_lower: Dict[str, str] = {}
+        collisions_resolved: List[Dict[str, str]] = []
+        manifest_rows: List[Dict[str, str]] = []
+        meta_chunks: List[Dict[str, Any]] = []
+        structure_rows: List[str] = []
+        staged_chunks: List[Tuple[str, str]] = []
+        preserved_chunk_ids: List[str] = []
+        changed_done_conflicts: List[str] = []
+        prev_chunk_id = ""
+        total_words = 0
 
-        chunk_rel_path = f"source_chunks/{chunk_id}.md"
-        chunk_abs_path = workspace / chunk_rel_path
-        chunk_abs_path.write_text(chunk_text.rstrip() + "\n", encoding="utf-8")
+        for rec_idx, rec in enumerate(scan_records, 1):
+            src_loc = str(rec["source_location"])
+            semantic_unit = str(rec["title"])
+            chunk_text = str(rec["text"])
+            candidate_stem = str(rec.get("candidate_stem") or f"chunk-{rec_idx:03d}")
+            part_hint = str(rec.get("part_hint") or f"r{rec_idx}")
+            chunk_id, collided = _allocate_unique_chunk_id(candidate_stem, src_loc, used_ids_lower, part_hint=part_hint)
+            if collided:
+                collisions_resolved.append({"source_location": src_loc, "assigned_chunk_id": chunk_id})
 
-        words = count_words(chunk_text)
-        chars = count_chars(chunk_text)
-        paras = count_paragraphs(chunk_text)
-        headings = count_headings(chunk_text)
-        tables = count_tables(chunk_text)
-        total_words += words
+            if not _is_safe_chunk_id(chunk_id):
+                print(f"Error: generated unsafe chunk_id: {chunk_id!r}", file=sys.stderr)
+                return 1
 
-        output_rel = f"output/{chunk_id}.md"
+            payload_text = chunk_text.rstrip() + "\n"
+            chunk_rel_path = f"source_chunks/{chunk_id}.md"
+            chunk_abs_path = chunks_dir / f"{chunk_id}.md"
+            new_sha = _sha256_text(payload_text)
 
-        manifest_rows.append({
-            "chunk_id": chunk_id,
-            "source_location": src_loc,
-            "word_or_page_range": f"{words} words",
-            "semantic_unit": semantic_unit,
-            "dependencies": prev_chunk_id,
-            "assigned_to": "coordinator",
-            "status": "ready",
-            "output_path": output_rel,
-            "qa_status": "pending",
-            "notes": "",
-        })
+            old_row = existing_rows_by_id.get(chunk_id)
+            old_same_content = False
+            if chunk_abs_path.is_file():
+                try:
+                    old_same_content = _sha256_file(chunk_abs_path) == new_sha
+                except OSError:
+                    old_same_content = False
 
-        meta_chunks.append({
-            "chunk_id": chunk_id,
-            "source_file": src_loc,
-            "source_chunk_path": chunk_rel_path,
-            "source_words": words,
-            "source_chars": chars,
-            "source_paragraphs": paras,
-            "source_headings": headings,
-            "source_tables": tables,
-            "epub_href": rec.get("epub_href"),
-            "epub_block_start": rec.get("epub_block_start"),
-            "epub_block_end": rec.get("epub_block_end"),
-        })
+            if old_row and not old_same_content and not force:
+                old_status = old_row.get("status", "").strip().lower()
+                out_rel_existing = old_row.get("output_path", "").strip() or f"output/{chunk_id}.md"
+                out_exists = False
+                try:
+                    out_exists = _resolve_inside_workspace(workspace, out_rel_existing, "output_path").is_file()
+                except ValueError:
+                    out_exists = False
+                if old_status == "done" or out_exists:
+                    changed_done_conflicts.append(chunk_id)
 
-        safe_unit = semantic_unit.replace("|", "\\|")
-        safe_loc = src_loc.replace("|", "\\|")
-        structure_rows.append(
-            f"| {chunk_id} | {safe_loc} | section ({words} words, {paras} paras) | {safe_unit} | standard |"
+            staged_chunks.append((chunk_id, payload_text))
+
+            words = count_words(chunk_text)
+            chars = count_chars(chunk_text)
+            paras = count_paragraphs(chunk_text)
+            headings = count_headings(chunk_text)
+            tables = count_tables(chunk_text)
+            total_words += words
+
+            output_rel = f"output/{chunk_id}.md"
+            if old_row and (old_same_content or not force):
+                preserved_chunk_ids.append(chunk_id)
+                manifest_rows.append({
+                    "chunk_id": chunk_id,
+                    "source_location": src_loc,
+                    "word_or_page_range": f"{words} words",
+                    "semantic_unit": semantic_unit,
+                    "dependencies": old_row.get("dependencies", prev_chunk_id) or prev_chunk_id,
+                    "assigned_to": old_row.get("assigned_to", "") or "coordinator",
+                    "status": old_row.get("status", "") or "ready",
+                    "output_path": old_row.get("output_path", "") or output_rel,
+                    "qa_status": old_row.get("qa_status", "") or "pending",
+                    "notes": old_row.get("notes", ""),
+                })
+            else:
+                manifest_rows.append({
+                    "chunk_id": chunk_id,
+                    "source_location": src_loc,
+                    "word_or_page_range": f"{words} words",
+                    "semantic_unit": semantic_unit,
+                    "dependencies": prev_chunk_id,
+                    "assigned_to": "coordinator",
+                    "status": "ready",
+                    "output_path": output_rel,
+                    "qa_status": "pending",
+                    "notes": "",
+                })
+
+            meta_chunks.append({
+                "chunk_id": chunk_id,
+                "source_file": src_loc,
+                "source_chunk_path": chunk_rel_path,
+                "source_sha256": new_sha,
+                "source_words": words,
+                "source_chars": chars,
+                "source_paragraphs": paras,
+                "source_headings": headings,
+                "source_tables": tables,
+                "epub_href": rec.get("epub_href"),
+                "epub_block_start": rec.get("epub_block_start"),
+                "epub_block_end": rec.get("epub_block_end"),
+            })
+
+            safe_unit = semantic_unit.replace("|", "\\|")
+            safe_loc = src_loc.replace("|", "\\|")
+            structure_rows.append(
+                f"| {chunk_id} | {safe_loc} | section ({words} words, {paras} paras) | {safe_unit} | standard |"
+            )
+            prev_chunk_id = chunk_id
+
+        if changed_done_conflicts and not force:
+            print(
+                "Error: re-scan aborted to protect completed work — source text changed for chunk(s): "
+                + ", ".join(changed_done_conflicts)
+                + ". Use --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 1
+
+        new_chunk_ids = {cid for cid, _txt in staged_chunks}
+        stale_manifest_ids = sorted(set(existing_rows_by_id.keys()) - new_chunk_ids)
+        stale_disk_files = sorted(
+            p.name for p in chunks_dir.glob("*.md") if p.stem not in new_chunk_ids
         )
-        prev_chunk_id = chunk_id
+        stale_with_work: List[str] = []
+        for scid in stale_manifest_ids:
+            srow = existing_rows_by_id[scid]
+            s_out_rel = srow.get("output_path", "").strip() or f"output/{scid}.md"
+            s_out_exists = False
+            try:
+                s_out_exists = _resolve_inside_workspace(workspace, s_out_rel, "output_path").is_file()
+            except ValueError:
+                s_out_exists = False
+            if srow.get("status", "").strip().lower() == "done" or s_out_exists:
+                stale_with_work.append(scid)
 
-    write_csv_rows(workspace / "chunk-manifest.csv", MANIFEST_HEADER, manifest_rows)
+        effective_stale_policy = stale_policy
+        if effective_stale_policy is None:
+            effective_stale_policy = "error" if (stale_with_work and not force) else "archive"
 
-    converted_notes = ""
-    if converted_sources:
-        lines_conv = [
-            f"- PDF converted: `{c['source_pdf']}` -> TXT `{c['converted_txt']}` & EPUB `{c['converted_epub']}`"
-            for c in converted_sources
-        ]
-        converted_notes = "\n".join(lines_conv) + "\n"
-    if source_epub_template:
-        converted_notes += f"- Source EPUB template preserved: `{source_epub_template}` (layout/CSS/assets preserved on `.epub` merge)\n"
+        if (stale_manifest_ids or stale_disk_files) and effective_stale_policy == "error":
+            print(
+                "Error: re-scan aborted because stale chunk(s) would be orphaned "
+                f"(manifest: {stale_manifest_ids}, disk: {stale_disk_files}). "
+                "Re-run with --stale-policy archive or --stale-policy keep (or --force).",
+                file=sys.stderr,
+            )
+            return 1
 
-    meta_payload = {
-        "version": read_pack_version(pack_root),
-        "scanned_at": datetime.now(timezone.utc).isoformat(),
-        "source": str(source_path),
-        "source_epub_template": source_epub_template,
-        "max_words": max_words,
-        "total_chunks": len(meta_chunks),
-        "total_words": total_words,
-        "converted_sources": converted_sources,
-        "chunks": meta_chunks,
-    }
-    (workspace / ".book-scan-meta.json").write_text(
-        json.dumps(meta_payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+        # Stage new chunk files first, then commit atomically
+        archived_stale: List[str] = []
+        for chunk_id, payload_text in staged_chunks:
+            _atomic_write_text(chunks_dir / f"{chunk_id}.md", payload_text, encoding="utf-8")
 
-    # Auto-mine recurring candidate terms across all scanned chunks for Phase 3 research
-    mined = mine_terms_ops(workspace, top_n=200, min_freq=2)
-    cand_rows = []
-    for cand in mined["candidates"][:25]:
-        t_safe = cand["term"].replace("|", "\\|")
-        status_mark = "in glossary" if cand["in_glossary"] else "needs research"
-        cand_rows.append(
-            f"| {t_safe} | {cand['category_guess']} | {cand['count']} | "
-            f"{cand['chunk_count']} | {cand['first_chunk_id']} | {status_mark} |"
+        if stale_disk_files and effective_stale_policy == "archive":
+            archive_dir = workspace / ".stale_chunks" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            for fname in stale_disk_files:
+                src_stale = chunks_dir / fname
+                dst_stale = archive_dir / fname
+                if src_stale.is_file():
+                    shutil.move(str(src_stale), str(dst_stale))
+                    archived_stale.append(str(dst_stale.relative_to(workspace).as_posix()))
+
+        manual_high_risk = _extract_manual_high_risk_rows(workspace / "source-map.md")
+
+        write_csv_rows(existing_manifest_path, MANIFEST_HEADER, manifest_rows)
+
+        converted_notes = ""
+        if converted_sources:
+            lines_conv = [
+                f"- PDF converted: `{c['source_pdf']}` -> TXT `{c['converted_txt']}` & EPUB `{c['converted_epub']}`"
+                for c in converted_sources
+            ]
+            converted_notes = "\n".join(lines_conv) + "\n"
+        if source_epub_template:
+            converted_notes += f"- Source EPUB template preserved: `{source_epub_template}` (layout/CSS/assets preserved on `.epub` merge)\n"
+
+        hazard_lines: List[str] = []
+        for diag in pdf_diagnostics:
+            if not diag.get("layout_preserved", False) or diag.get("extraction_confidence") in {"low", "medium"} or diag.get("uncertainties"):
+                note = "; ".join(diag.get("uncertainties", [])) or f"engine={diag.get('engine')}"
+                hazard_lines.append(
+                    f"PDF `{diag.get('source_pdf')}` extracted via `{diag.get('engine')}` "
+                    f"(confidence={diag.get('extraction_confidence')}, layout_preserved=false): {note}"
+                )
+        extraction_hazards_txt = "; ".join(hazard_lines) if hazard_lines else "None detected during automated scan"
+
+        meta_payload: Dict[str, Any] = {
+            "version": read_pack_version(pack_root),
+            "scanned_at": datetime.now(timezone.utc).isoformat(),
+            "source": str(source_path),
+            "source_epub_template": source_epub_template,
+            "max_words": max_words,
+            "total_chunks": len(meta_chunks),
+            "total_words": total_words,
+            "converted_sources": converted_sources,
+            "chunks": meta_chunks,
+        }
+        if pdf_diagnostics:
+            meta_payload["pdf_diagnostics"] = pdf_diagnostics
+        if collisions_resolved:
+            meta_payload["id_collisions_resolved"] = collisions_resolved
+
+        _atomic_write_text(
+            workspace / ".book-scan-meta.json",
+            json.dumps(meta_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
-    cand_section = (
-        "\n\n## Recurring Entities & Candidate Terms\n"
-        "| Term | Category | Count | Chunks | First Seen | Status |\n"
-        "|---|---|---|---|---|---|\n"
-        + ("\n".join(cand_rows) if cand_rows else "| (none detected at freq >= 2) | - | 0 | 0 | - | - |")
-        + "\n"
-    )
 
-    source_map_content = (
-        "# Source Map\n\n"
-        "## Overview\n"
-        f"- Source path: {source_path}\n"
-        f"- Total chunks: {len(meta_chunks)}\n"
-        f"- Total source words: {total_words}\n"
-        f"{converted_notes}"
-        "- Extraction hazards: None detected during automated scan\n\n"
-        "## Structure\n"
-        "| ID | Source location | Type | Notes | Risk |\n"
-        "|---|---|---|---|---|\n"
-        + "\n".join(structure_rows)
-        + "\n\n## High-Risk Items\n"
-        "| ID | Issue | Mitigation |\n"
-        "|---|---|---|\n"
-        + cand_section
-    )
-    (workspace / "source-map.md").write_text(source_map_content, encoding="utf-8")
+        # Auto-mine recurring candidate terms across manifest chunks for Phase 3 research
+        mined = mine_terms_ops(workspace, top_n=200, min_freq=2)
+        cand_rows = []
+        for cand in mined["candidates"][:25]:
+            t_safe = cand["term"].replace("|", "\\|")
+            status_mark = "in glossary" if cand["in_glossary"] else "needs research"
+            cand_rows.append(
+                f"| {t_safe} | {cand['category_guess']} | {cand['count']} | "
+                f"{cand['chunk_count']} | {cand['first_chunk_id']} | {status_mark} |"
+            )
+        cand_section = (
+            "\n\n## Recurring Entities & Candidate Terms\n"
+            "| Term | Category | Count | Chunks | First Seen | Status |\n"
+            "|---|---|---|---|---|---|\n"
+            + ("\n".join(cand_rows) if cand_rows else "| (none detected at freq >= 2) | - | 0 | 0 | - | - |")
+            + "\n"
+        )
+        hr_body = ("\n".join(manual_high_risk) + "\n") if manual_high_risk else ""
+        source_map_content = (
+            "# Source Map\n\n"
+            "## Overview\n"
+            f"- Source path: {source_path}\n"
+            f"- Total chunks: {len(meta_chunks)}\n"
+            f"- Total source words: {total_words}\n"
+            f"{converted_notes}"
+            f"- Extraction hazards: {extraction_hazards_txt}\n\n"
+            "## Structure\n"
+            "| ID | Source location | Type | Notes | Risk |\n"
+            "|---|---|---|---|---|\n"
+            + "\n".join(structure_rows)
+            + "\n\n## High-Risk Items\n"
+            "| ID | Issue | Mitigation |\n"
+            "|---|---|---|\n"
+            + hr_body
+            + cand_section
+        )
+        _atomic_write_text(workspace / "source-map.md", source_map_content, encoding="utf-8")
 
     result = {
         "command": "scan",
@@ -3202,6 +4347,11 @@ def cmd_scan(args: argparse.Namespace, pack_root: Path) -> int:
         "total_words": total_words,
         "layout_preserving_epub": bool(source_epub_template),
         "converted_sources": converted_sources,
+        "pdf_diagnostics": pdf_diagnostics,
+        "preserved_chunks": len(preserved_chunk_ids),
+        "stale_policy": effective_stale_policy,
+        "archived_stale_chunks": archived_stale,
+        "id_collisions_resolved": collisions_resolved,
         "candidate_terms_count": mined["total_candidates"],
         "candidate_terms_path": mined["output_path"],
         "chunk_ids": [c["chunk_id"] for c in meta_chunks],
@@ -3213,6 +4363,10 @@ def cmd_scan(args: argparse.Namespace, pack_root: Path) -> int:
         for conv in converted_sources:
             print(f"  Converted PDF -> TXT : {conv['converted_txt']}")
             print(f"  Converted PDF -> EPUB: {conv['converted_epub']}")
+        for diag in pdf_diagnostics:
+            print(f"  PDF engine: {diag.get('engine')} (confidence={diag.get('extraction_confidence')}, layout_preserved=false)")
+        if archived_stale:
+            print(f"  Archived stale chunks: {len(archived_stale)}")
         print(f"  Mined candidate terms: {mined['total_candidates']} -> {mined['output_path']}")
         for c in meta_chunks:
             print(f"  - {c['chunk_id']}: {c['source_words']}w, {c['source_paragraphs']}p -> {c['source_chunk_path']}")
@@ -3254,15 +4408,17 @@ def mine_terms_ops(workspace: Path, top_n: int = 200, min_freq: int = 2) -> Dict
     manifest_rows = read_csv_rows(workspace / "chunk-manifest.csv", MANIFEST_HEADER)
     ordered_ids = [r["chunk_id"] for r in manifest_rows if r.get("chunk_id")]
     chunk_files: List[Tuple[str, Path]] = []
-    seen_files: Set[Path] = set()
-    for cid in ordered_ids:
-        fp = chunks_dir / f"{cid}.md"
-        if fp.is_file():
-            chunk_files.append((cid, fp))
-            seen_files.add(fp)
-    for fp in sorted(chunks_dir.glob("*.md"), key=lambda p: natural_sort_key(p.name)):
-        if fp not in seen_files:
-            chunk_files.append((fp.stem, fp))
+    if ordered_ids:
+        for cid in ordered_ids:
+            if not _is_safe_chunk_id(cid):
+                continue
+            fp = _resolve_inside_workspace(workspace, f"source_chunks/{cid}.md", "source_chunk")
+            if fp.is_file():
+                chunk_files.append((cid, fp))
+    else:
+        for fp in sorted(chunks_dir.glob("*.md"), key=lambda p: natural_sort_key(p.name)):
+            if _is_within_dir(fp, workspace):
+                chunk_files.append((fp.stem, fp))
 
     glossary_rows = read_csv_rows(workspace / "glossary.csv", GLOSSARY_HEADER)
     glossary_terms = {r.get("term", "").strip().lower() for r in glossary_rows if r.get("term", "").strip()}
@@ -3360,7 +4516,7 @@ def mine_terms_ops(workspace: Path, top_n: int = 200, min_freq: int = 2) -> Dict
         "unsolved_candidates": sum(1 for c in candidates if not c["in_glossary"]),
         "candidates": candidates,
     }
-    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_text(out_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return {
         "output_path": str(out_path),
         "chunks_scanned": len(chunk_files),
@@ -3448,13 +4604,15 @@ def bundle_chunk_ops(
     prev_id = manifest_rows[row_idx - 1]["chunk_id"] if row_idx > 0 else ""
     next_id = manifest_rows[row_idx + 1]["chunk_id"] if row_idx + 1 < len(manifest_rows) else ""
 
-    src_chunk_path = workspace / "source_chunks" / f"{chunk_id}.md"
+    if not _is_safe_chunk_id(chunk_id):
+        raise ValueError(f"Unsafe chunk_id: {chunk_id!r}")
+    src_chunk_path = _resolve_inside_workspace(workspace, f"source_chunks/{chunk_id}.md", "source_chunk")
     if not src_chunk_path.is_file():
         raise FileNotFoundError(f"Source chunk file not found: {src_chunk_path}")
     source_text = src_chunk_path.read_text(encoding="utf-8", errors="replace").strip()
 
     out_rel = row.get("output_path", "").strip() or f"output/{chunk_id}.md"
-    target_file = Path(out_rel) if Path(out_rel).is_absolute() else (workspace / out_rel)
+    target_file = _resolve_inside_workspace(workspace, out_rel, "output_path")
     target_text = target_file.read_text(encoding="utf-8", errors="replace").strip() if target_file.is_file() else ""
 
     match_corpus = _strip_block_anchors(source_text) + "\n" + target_text
@@ -3603,8 +4761,7 @@ def bundle_chunk_ops(
 
     packet_content = "\n\n---\n\n".join(sections) + "\n"
     dest = out_path if out_path else (workspace / "packets" / f"{chunk_id}-{role}.md")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(packet_content, encoding="utf-8")
+    _atomic_write_text(dest, packet_content, encoding="utf-8")
 
     return {
         "chunk_id": chunk_id,
@@ -3654,21 +4811,24 @@ def _write_converted_output(
     title: str,
     author: str,
     lang: str,
+    source_path: Optional[Path] = None,
 ) -> Path:
-    """Write a converted book output file in txt, epub, or md format."""
+    """Write a converted book output file atomically in txt, epub, or md format."""
+    if source_path is not None:
+        _validate_safe_output_path(out_path, source_path=source_path)
     chapter_pairs = [(ch_title, body) for _loc, ch_title, body in units]
     toc_lines = [f"- {ch_title}" for ch_title, _body in chapter_pairs] if len(chapter_pairs) > 1 else None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "epub":
         write_epub_book(out_path, chapter_pairs, title=title, author=author, lang=lang)
     elif fmt == "txt":
-        out_path.write_text(render_plain_txt(chapter_pairs, toc_lines=toc_lines, title=title), encoding="utf-8")
+        _atomic_write_text(out_path, render_plain_txt(chapter_pairs, toc_lines=toc_lines, title=title), encoding="utf-8")
     else:
         parts = [f"# {title}"]
         if toc_lines:
             parts.append("## Table of Contents\n\n" + "\n".join(toc_lines) + "\n\n---")
         parts.extend(body.strip() for _t, body in chapter_pairs if body.strip())
-        out_path.write_text("\n\n".join(parts).rstrip() + "\n", encoding="utf-8")
+        _atomic_write_text(out_path, "\n\n".join(parts).rstrip() + "\n", encoding="utf-8")
     return out_path
 
 
@@ -3679,7 +4839,7 @@ def cmd_convert(args: argparse.Namespace, pack_root: Path) -> int:
         return 1
 
     try:
-        units, _ = _collect_source_units(source_path, convert_dir=None)
+        units, _, pdf_diagnostics = _collect_source_units_with_diagnostics(source_path, convert_dir=None)
     except Exception as exc:
         print(f"Error converting source: {exc}", file=sys.stderr)
         return 1
@@ -3693,30 +4853,34 @@ def cmd_convert(args: argparse.Namespace, pack_root: Path) -> int:
     lang = args.lang or "und"
     outputs_written: List[str] = []
 
-    if args.out:
-        out_path = Path(args.out).expanduser().resolve()
-        ext = out_path.suffix.lower()
-        fmt = args.format if args.format != "auto" else (
-            "epub" if ext == ".epub" else ("txt" if ext == ".txt" else "md")
-        )
-        if fmt == "both":
-            stem = out_path.with_suffix("")
-            outputs_written.append(str(_write_converted_output(stem.with_suffix(".txt"), "txt", units, title, author, lang)))
-            outputs_written.append(str(_write_converted_output(stem.with_suffix(".epub"), "epub", units, title, author, lang)))
-        else:
-            outputs_written.append(str(_write_converted_output(out_path, fmt, units, title, author, lang)))
+    try:
+        if args.out:
+            out_path = Path(args.out).expanduser().resolve()
+            ext = out_path.suffix.lower()
+            fmt = args.format if args.format != "auto" else (
+                "epub" if ext == ".epub" else ("txt" if ext == ".txt" else "md")
+            )
+            if fmt == "both":
+                stem = out_path.with_suffix("")
+                outputs_written.append(str(_write_converted_output(stem.with_suffix(".txt"), "txt", units, title, author, lang, source_path=source_path)))
+                outputs_written.append(str(_write_converted_output(stem.with_suffix(".epub"), "epub", units, title, author, lang, source_path=source_path)))
+            else:
+                outputs_written.append(str(_write_converted_output(out_path, fmt, units, title, author, lang, source_path=source_path)))
 
-    if args.also_out:
-        also_path = Path(args.also_out).expanduser().resolve()
-        ext2 = also_path.suffix.lower()
-        fmt2 = "epub" if ext2 == ".epub" else ("txt" if ext2 == ".txt" else "md")
-        outputs_written.append(str(_write_converted_output(also_path, fmt2, units, title, author, lang)))
+        if args.also_out:
+            also_path = Path(args.also_out).expanduser().resolve()
+            ext2 = also_path.suffix.lower()
+            fmt2 = "epub" if ext2 == ".epub" else ("txt" if ext2 == ".txt" else "md")
+            outputs_written.append(str(_write_converted_output(also_path, fmt2, units, title, author, lang, source_path=source_path)))
 
-    if args.out_dir:
-        out_dir = Path(args.out_dir).expanduser().resolve()
-        safe_stem = slugify_id(source_path.stem)
-        outputs_written.append(str(_write_converted_output(out_dir / f"{safe_stem}.txt", "txt", units, title, author, lang)))
-        outputs_written.append(str(_write_converted_output(out_dir / f"{safe_stem}.epub", "epub", units, title, author, lang)))
+        if args.out_dir:
+            out_dir = Path(args.out_dir).expanduser().resolve()
+            safe_stem = slugify_id(source_path.stem)
+            outputs_written.append(str(_write_converted_output(out_dir / f"{safe_stem}.txt", "txt", units, title, author, lang, source_path=source_path)))
+            outputs_written.append(str(_write_converted_output(out_dir / f"{safe_stem}.epub", "epub", units, title, author, lang, source_path=source_path)))
+    except Exception as exc:
+        print(f"Error writing converted output: {exc}", file=sys.stderr)
+        return 1
 
     if not outputs_written:
         print("Error: provide --out or --out-dir", file=sys.stderr)
@@ -3728,11 +4892,14 @@ def cmd_convert(args: argparse.Namespace, pack_root: Path) -> int:
         "sections": len(units),
         "words": sum(count_words(u[2]) for u in units),
         "outputs": outputs_written,
+        "pdf_diagnostics": pdf_diagnostics,
     }
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         print(f"Converted {source_path} ({len(units)} section(s)):")
+        for diag in pdf_diagnostics:
+            print(f"  PDF engine: {diag.get('engine')} (confidence={diag.get('extraction_confidence')}, layout_preserved=false)")
         for out_f in outputs_written:
             print(f"  -> {out_f}")
     return 0
@@ -3870,6 +5037,221 @@ def _extract_prose_numbers(text: str) -> Set[str]:
     return {re.sub(r"[.,]", "", num) for num in raw_nums}
 
 
+def _validate_manifest_and_meta(
+    workspace: Path,
+    manifest_path: Path,
+    meta_path: Path,
+) -> Tuple[List[Dict[str, str]], Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
+    """
+    Validate chunk-manifest.csv and .book-scan-meta.json bidirectionally.
+    Checks legacy header integrity, unique/safe chunk IDs, unique output paths,
+    exact bidirectional coverage, source ordering, workspace containment, and
+    valid non-overlapping EPUB block ranges. Does not invent hashes or approvals.
+    Returns (manifest_rows, meta_by_id, errors).
+    """
+    errors: List[Dict[str, str]] = []
+
+    def _err(check: str, msg: str, cid: str = "") -> None:
+        item = {"check": check, "level": "error", "message": msg}
+        if cid:
+            item["chunk_id"] = cid
+        errors.append(item)
+
+    if not manifest_path.is_file():
+        _err("completeness", "Missing chunk-manifest.csv")
+        return [], {}, errors
+
+    actual_header, raw_rows = read_csv_header_and_rows(manifest_path)
+    missing_cols = [col for col in MANIFEST_HEADER if col not in actual_header]
+    if missing_cols:
+        _err("completeness", f"chunk-manifest.csv missing required header column(s): {', '.join(missing_cols)}")
+        return [], {}, errors
+
+    manifest_rows = [{**{col: r.get(col, "") for col in MANIFEST_HEADER},
+                      **({"output_sha256": r["output_sha256"]} if "output_sha256" in r else {})}
+                     for r in raw_rows]
+    if not manifest_rows:
+        _err("completeness", "chunk-manifest.csv contains no chunk rows")
+        return [], {}, errors
+
+    seen_manifest_ids_low: Dict[str, str] = {}
+    seen_output_paths: Dict[Path, str] = {}
+    manifest_order: List[str] = []
+
+    for row_idx, row in enumerate(manifest_rows, 1):
+        cid = row.get("chunk_id", "").strip()
+        if not cid:
+            _err("completeness", f"Manifest row {row_idx} has empty chunk_id")
+            continue
+        if not _is_safe_chunk_id(cid):
+            _err("completeness", f"Unsafe chunk_id in chunk-manifest.csv: {cid!r}", cid)
+            continue
+        if cid.lower() in seen_manifest_ids_low:
+            _err(
+                "completeness",
+                f"Duplicate chunk_id in chunk-manifest.csv: '{cid}' (collides with '{seen_manifest_ids_low[cid.lower()]}')",
+                cid,
+            )
+            continue
+        seen_manifest_ids_low[cid.lower()] = cid
+        manifest_order.append(cid)
+
+        out_rel = row.get("output_path", "").strip()
+        if out_rel:
+            try:
+                out_res = _resolve_inside_workspace(workspace, out_rel, "output_path")
+                if out_res in seen_output_paths:
+                    _err(
+                        "completeness",
+                        f"Duplicate output_path '{out_rel}' shared by '{seen_output_paths[out_res]}' and '{cid}'",
+                        cid,
+                    )
+                else:
+                    seen_output_paths[out_res] = cid
+            except ValueError as exc:
+                _err("completeness", f"Invalid output_path in chunk-manifest.csv: {exc}", cid)
+
+    meta_by_id: Dict[str, Dict[str, Any]] = {}
+    meta_order: List[str] = []
+    if meta_path.is_file():
+        try:
+            meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta_data, dict):
+                raise ValueError("Root JSON must be an object")
+            raw_chunks = meta_data.get("chunks")
+            if not isinstance(raw_chunks, list):
+                _err("completeness", ".book-scan-meta.json missing valid 'chunks' list")
+            else:
+                if "total_chunks" in meta_data and int(meta_data["total_chunks"]) != len(raw_chunks):
+                    _err(
+                        "completeness",
+                        f".book-scan-meta.json total_chunks ({meta_data['total_chunks']}) != len(chunks) ({len(raw_chunks)})",
+                    )
+                seen_meta_low: Dict[str, str] = {}
+                epub_ranges_by_href: Dict[str, List[Tuple[int, int, str]]] = {}
+                for c_idx, c in enumerate(raw_chunks, 1):
+                    if not isinstance(c, dict):
+                        _err("completeness", f".book-scan-meta.json chunks[{c_idx}] is not an object")
+                        continue
+                    mcid = str(c.get("chunk_id", "")).strip()
+                    if not mcid or not _is_safe_chunk_id(mcid):
+                        _err("completeness", f"Invalid chunk_id in .book-scan-meta.json chunks[{c_idx}]: {mcid!r}")
+                        continue
+                    if mcid.lower() in seen_meta_low:
+                        _err("completeness", f"Duplicate chunk_id in .book-scan-meta.json: '{mcid}'", mcid)
+                        continue
+                    seen_meta_low[mcid.lower()] = mcid
+                    meta_by_id[mcid] = c
+                    meta_order.append(mcid)
+
+                    src_chunk_rel = str(c.get("source_chunk_path") or f"source_chunks/{mcid}.md").strip()
+                    try:
+                        sc_path = _resolve_inside_workspace(workspace, src_chunk_rel, "source_chunk_path")
+                        if not sc_path.is_file():
+                            _err("completeness", f"Scanned source chunk missing on disk: {src_chunk_rel}", mcid)
+                        elif c.get("source_sha256"):
+                            digest = str(c["source_sha256"])
+                            if not re.fullmatch(r"[0-9a-f]{64}", digest) or _sha256_file(sc_path) != digest:
+                                _err("manifest-hash", f"Scanned source SHA-256 mismatch: {src_chunk_rel}", mcid)
+                    except ValueError as exc:
+                        _err("completeness", f"Invalid source_chunk_path in .book-scan-meta.json: {exc}", mcid)
+
+                    href = c.get("epub_href")
+                    b_start = c.get("epub_block_start")
+                    b_end = c.get("epub_block_end")
+                    if href and (b_start is not None or b_end is not None):
+                        if not isinstance(b_start, int) or not isinstance(b_end, int) or b_start < 0 or b_end <= b_start:
+                            _err("completeness", f"Invalid EPUB block range [{b_start}, {b_end}) for {href}", mcid)
+                        else:
+                            epub_ranges_by_href.setdefault(str(href), []).append((b_start, b_end, mcid))
+
+                for href, ranges in epub_ranges_by_href.items():
+                    ranges.sort(key=lambda it: (it[0], it[1]))
+                    prev_end = -1
+                    prev_cid = ""
+                    for bs, be, rcid in ranges:
+                        if bs < prev_end:
+                            _err(
+                                "completeness",
+                                f"Overlapping EPUB block ranges for '{href}' between '{prev_cid}' and '{rcid}'",
+                                rcid,
+                            )
+                        prev_end = max(prev_end, be)
+                        prev_cid = rcid
+        except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+            _err("completeness", f"Corrupt .book-scan-meta.json: {exc}")
+
+    # Bidirectional coverage & source order check
+    if meta_by_id:
+        manifest_id_set = set(manifest_order)
+        meta_id_set = set(meta_order)
+        for mcid in meta_order:
+            if mcid not in manifest_id_set:
+                _err("completeness", f"Scanned chunk '{mcid}' missing from chunk-manifest.csv", mcid)
+        for cid in manifest_order:
+            if cid not in meta_id_set:
+                _err("completeness", f"Manifest chunk '{cid}' missing from .book-scan-meta.json", cid)
+        if manifest_id_set == meta_id_set and manifest_order != meta_order:
+            _err("completeness", "Chunk order in chunk-manifest.csv does not match .book-scan-meta.json source order")
+
+    if not errors:
+        for finding in check_manifest(manifest_rows, {"chunks": list(meta_by_id.values())}, workspace=workspace):
+            if finding["code"] == "MAN_HASH_STALE":
+                _err("manifest-hash", finding["message"], finding["chunk_id"])
+
+    return manifest_rows, meta_by_id, errors
+
+
+def _validate_epub_chunk_anchors(
+    source_text: str,
+    target_text: str,
+) -> List[Tuple[str, str]]:
+    """
+    Validate EPUB <!-- @bN --> block anchor parity between source and target chunks.
+    Returns list of (level, message).
+    """
+    findings: List[Tuple[str, str]] = []
+    src_info = _inspect_anchor_lines(source_text)
+    if not src_info["valid_anchors"]:
+        return findings
+
+    tgt_info = _inspect_anchor_lines(target_text)
+    if tgt_info["malformed"]:
+        ln, snippet = tgt_info["malformed"][0]
+        findings.append(("error", f"Malformed EPUB block anchor on line {ln}: {snippet}"))
+        return findings
+
+    if tgt_info["valid_anchors"]:
+        if tgt_info["duplicates"]:
+            findings.append(("error", f"Duplicate EPUB block anchor(s) in target: {['@b' + str(d) for d in tgt_info['duplicates']]}"))
+        if tgt_info["out_of_order"]:
+            findings.append(("error", f"Out-of-order EPUB block anchors in target: {['@b' + str(d) for d in tgt_info['indices']]}"))
+        expected_set = set(src_info["indices"])
+        actual_set = set(tgt_info["indices"])
+        missing = sorted(expected_set - actual_set)
+        extra = sorted(actual_set - expected_set)
+        if missing:
+            findings.append(("error", f"Missing EPUB block anchor(s) in target: {['@b' + str(m) for m in missing]}"))
+        if extra:
+            findings.append(("error", f"Unexpected/out-of-range EPUB block anchor(s) in target: {['@b' + str(x) for x in extra]}"))
+        if not missing and not extra and not tgt_info["duplicates"] and not tgt_info["out_of_order"]:
+            try:
+                _ok, segs = _parse_anchored_md_segments(target_text)
+                empty_ids = [f"@b{a_idx}" for a_idx, seg_items in segs if not seg_items]
+                if empty_ids:
+                    findings.append(("error", f"Empty translated segment for EPUB anchor(s): {empty_ids}"))
+            except ValueError as exc:
+                findings.append(("error", str(exc)))
+    else:
+        t_blocks = _parse_md_blocks_for_dom(target_text)
+        if len(t_blocks) < len(src_info["indices"]):
+            findings.append((
+                "error",
+                f"EPUB chunk dropped anchors and has fewer blocks ({len(t_blocks)}) than source anchors ({len(src_info['indices'])})",
+            ))
+    return findings
+
+
 def run_verify(
     workspace: Path,
     min_word_ratio: Optional[float] = None,
@@ -3878,11 +5260,21 @@ def run_verify(
     strict: bool = False,
     require_dossier: bool = False,
     enforce_glossary: bool = False,
+    review_signoff: Optional[str] = None,
+    mandatory_only: bool = False,
 ) -> Dict[str, Any]:
-    """Run deterministic completeness, parity, dossier, formal-data, script-leakage, locale, and glossary checks."""
+    """
+    Run deterministic completeness, manifest<->meta bidirectional integrity,
+    workspace boundary, EPUB anchor/asset parity, parity, dossier, formal-data,
+    script-leakage, locale, and glossary checks.
+    Review findings require explicit source/target/finding-bound signoff.
+    """
     errors: List[Dict[str, str]] = []
     warnings: List[Dict[str, str]] = []
     chunk_metrics: List[Dict[str, Any]] = []
+    qa_findings: List[Dict[str, Any]] = []
+    reviews: List[Dict[str, Any]] = []
+    signoffs: List[Dict[str, Any]] = []
 
     def add_finding(level: str, check: str, message: str, chunk_id: str = "") -> None:
         item = {"check": check, "level": level, "message": message}
@@ -3892,6 +5284,16 @@ def run_verify(
             errors.append(item)
         else:
             warnings.append(item)
+
+    if review_signoff:
+        try:
+            receipt = _resolve_inside_workspace(workspace, review_signoff, "review_signoff")
+            raw = json.loads(receipt.read_text(encoding="utf-8"))
+            if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+                raise ValueError("Review signoff must be an array of objects")
+            signoffs = raw
+        except (ValueError, OSError, UnicodeError) as exc:
+            add_finding("error", "review-signoff", str(exc))
 
     brief_ctx = _read_brief_context(workspace)
     src_lang = brief_ctx["source_lang"]
@@ -3912,42 +5314,20 @@ def run_verify(
         )
 
     manifest_path = workspace / "chunk-manifest.csv"
-    if not manifest_path.is_file():
-        add_finding("error", "completeness", "Missing chunk-manifest.csv")
-        return {
-            "passed": False,
-            "dossier_complete": dossier_complete,
-            "errors": errors,
-            "warnings": warnings,
-            "chunk_metrics": chunk_metrics,
-        }
-
-    manifest_rows = read_csv_rows(manifest_path, MANIFEST_HEADER)
-    if not manifest_rows:
-        add_finding("error", "completeness", "chunk-manifest.csv contains no chunk rows")
-        return {
-            "passed": False,
-            "dossier_complete": dossier_complete,
-            "errors": errors,
-            "warnings": warnings,
-            "chunk_metrics": chunk_metrics,
-        }
-
-    meta_by_id: Dict[str, Dict[str, Any]] = {}
     meta_path = workspace / ".book-scan-meta.json"
-    if meta_path.is_file():
-        try:
-            meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
-            for c in meta_data.get("chunks", []):
-                if isinstance(c, dict) and c.get("chunk_id"):
-                    meta_by_id[c["chunk_id"]] = c
-        except (json.JSONDecodeError, OSError) as exc:
-            add_finding("error", "completeness", f"Corrupt .book-scan-meta.json: {exc}")
-
-    manifest_ids = {r["chunk_id"] for r in manifest_rows if r.get("chunk_id")}
-    for cid in sorted(meta_by_id):
-        if cid not in manifest_ids:
-            add_finding("error", "completeness", f"Scanned chunk '{cid}' missing from chunk-manifest.csv", cid)
+    manifest_rows, meta_by_id, mm_errors = _validate_manifest_and_meta(workspace, manifest_path, meta_path)
+    errors.extend(mm_errors)
+    if not manifest_rows:
+        return {
+            "passed": False,
+            "total_chunks": 0,
+            "dossier_complete": dossier_complete,
+            "errors": errors,
+            "warnings": warnings,
+            "chunk_metrics": chunk_metrics,
+            "qa_findings": qa_findings,
+            "reviews": reviews,
+        }
 
     glossary_rows = read_csv_rows(workspace / "glossary.csv", GLOSSARY_HEADER)
 
@@ -3980,7 +5360,6 @@ def run_verify(
     term_applied_chunks: Dict[str, List[str]] = {}
     term_missing_chunks: Dict[str, List[Tuple[str, str]]] = {}
     vi_dialogue_styles: Dict[str, Set[str]] = {"em_dash": set(), "double_quote": set()}
-    non_cjk_targets = {"vi", "en", "fr", "de", "es"}
 
     for row in manifest_rows:
         cid = row.get("chunk_id", "").strip()
@@ -3994,9 +5373,11 @@ def run_verify(
             add_finding("error", "completeness", "Chunk has empty output_path", cid)
             continue
 
-        out_path = Path(out_rel)
-        if not out_path.is_absolute():
-            out_path = workspace / out_rel
+        try:
+            out_path = _resolve_inside_workspace(workspace, out_rel, "output_path")
+        except ValueError:
+            # Already recorded in _validate_manifest_and_meta
+            continue
         if not out_path.is_file():
             add_finding("error", "completeness", f"Translated output file missing: {out_rel}", cid)
             continue
@@ -4013,10 +5394,51 @@ def run_verify(
 
         meta = meta_by_id.get(cid, {})
         source_text = ""
-        src_chunk_rel = meta.get("source_chunk_path") or f"source_chunks/{cid}.md"
-        src_chunk_path = workspace / src_chunk_rel
-        if src_chunk_path.is_file():
-            source_text = src_chunk_path.read_text(encoding="utf-8", errors="replace")
+        src_chunk_rel = str(meta.get("source_chunk_path") or f"source_chunks/{cid}.md").strip()
+        try:
+            src_chunk_path = _resolve_inside_workspace(workspace, src_chunk_rel, "source_chunk_path")
+            if src_chunk_path.is_file():
+                source_text = src_chunk_path.read_text(encoding="utf-8", errors="replace")
+        except ValueError:
+            source_text = ""
+
+        if not source_text:
+            add_finding("error", "completeness", "Source chunk missing or empty", cid)
+            continue
+        for finding in check_fidelity(source_text, target_text, locale=tgt_lang,
+                                      policy={"chunk_id": cid, "source_locale": src_lang, "check_anchors": False}):
+            qa_findings.append(finding)
+            code = finding["code"]
+            if finding["severity"] == "review":
+                finding_sha = _sha256_text(json.dumps(finding, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+                binding = {"chunk_id": cid, "source_sha256": _sha256_file(src_chunk_path),
+                           "target_sha256": _sha256_file(out_path), "finding_sha256": finding_sha}
+                accepted = any(all(item.get(k) == v for k, v in binding.items()) and
+                               item.get("decision") == "accepted" and
+                               isinstance(item.get("reviewer"), str) and item["reviewer"].strip() and
+                               isinstance(item.get("reason"), str) and item["reason"].strip()
+                               for item in signoffs)
+                reviews.append({"finding": finding, **binding, "accepted": accepted})
+                if not accepted:
+                    add_finding("error", "review-required", finding["message"], cid)
+            elif finding["severity"] == "error":
+                category = "script-leakage" if code == "FID_SCRIPT_LEAK" else "formal-data"
+                add_finding("error", category, finding["message"], cid)
+            else:
+                add_finding("warning", "fidelity", finding["message"], cid)
+
+        if source_text and (meta.get("epub_href") or _inspect_anchor_lines(source_text)["valid_anchors"]):
+            for lvl, msg in _validate_epub_chunk_anchors(source_text, target_text):
+                add_finding(lvl, "epub-anchor", msg, cid)
+            s_clean_epub = _strip_code_and_anchors(source_text)
+            for m_img in re.finditer(r"!\[[^\]]*\]\(([^)\s]+)\)", s_clean_epub):
+                img_src = m_img.group(1).strip()
+                if img_src and img_src not in target_text:
+                    add_finding("error", "epub-asset", f"EPUB inline image reference missing in target: {img_src}", cid)
+
+        if mandatory_only:
+            continue
+
 
         s_words = int(meta.get("source_words", count_words(source_text) if source_text else 0))
         s_chars = int(meta.get("source_chars", count_chars(source_text) if source_text else 0))
@@ -4131,34 +5553,7 @@ def run_verify(
                 src_fn_refs = set(re.findall(r"\]\(([^)\s]+#[A-Za-z0-9_.-]+)\)", s_clean))
                 for ref_href in sorted(src_fn_refs):
                     if ref_href not in target_text:
-                        lvl = "error" if strict else "warning"
-                        add_finding(lvl, "formal-data", f"EPUB inline link target missing: {ref_href}", cid)
-
-            s_nums = _extract_prose_numbers(source_text)
-            t_nums = _extract_prose_numbers(target_text)
-            missing_nums = sorted(s_nums - t_nums)
-            if missing_nums:
-                lvl = "error" if strict else "warning"
-                add_finding(
-                    lvl,
-                    "formal-data",
-                    f"Numeric value(s) from source missing in target: {', '.join(missing_nums[:5])}",
-                    cid,
-                )
-
-        # Check 6: Untranslated CJK Script Leakage (for non-CJK target languages)
-        if tgt_lang in non_cjk_targets:
-            t_leak_scan = _strip_code_and_anchors(target_text)
-            t_leak_scan = re.sub(r"`[^`\n]+`", " ", t_leak_scan)
-            t_leak_scan = re.sub(r"\([^)\n]{1,45}\)", " ", t_leak_scan)
-            m_cjk = re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]{2,}", t_leak_scan)
-            if m_cjk:
-                add_finding(
-                    "error",
-                    "script-leakage",
-                    f"Untranslated CJK script detected in '{tgt_lang}' output: '{m_cjk.group(0)[:20]}'",
-                    cid,
-                )
+                        add_finding("error", "formal-data", f"EPUB inline link target missing: {ref_href}", cid)
 
         # Check 7: Vietnamese Locale Linter
         if tgt_lang == "vi":
@@ -4208,6 +5603,8 @@ def run_verify(
         "errors": errors,
         "warnings": warnings,
         "chunk_metrics": chunk_metrics,
+        "qa_findings": qa_findings,
+        "reviews": reviews,
     }
 
 
@@ -4225,6 +5622,7 @@ def cmd_verify(args: argparse.Namespace, pack_root: Path) -> int:
         strict=args.strict,
         require_dossier=args.require_dossier,
         enforce_glossary=args.enforce_glossary,
+        review_signoff=args.review_signoff,
     )
 
     if args.json:
@@ -4272,13 +5670,14 @@ def _update_qa_completeness_audit(qa_report_path: Path, audit_section: str) -> N
     else:
         content = FALLBACK_TEMPLATES["qa-report.md"]
 
-    marker = "## Completeness Audit"
-    if marker in content:
-        idx = content.index(marker)
-        content = content[:idx].rstrip() + "\n\n" + audit_section.strip() + "\n"
+    pattern = re.compile(r"(?ms)^## Completeness Audit\b.*?(?=^## |\Z)")
+    replacement = audit_section.strip() + "\n"
+    if pattern.search(content):
+        content = pattern.sub(lambda _m: replacement + "\n", content, count=1)
+        content = re.sub(r"\n{3,}", "\n\n", content).rstrip() + "\n"
     else:
-        content = content.rstrip() + "\n\n" + audit_section.strip() + "\n"
-    qa_report_path.write_text(content, encoding="utf-8")
+        content = content.rstrip() + "\n\n" + replacement
+    _atomic_write_text(qa_report_path, content, encoding="utf-8")
 
 
 def _read_brief_target_lang(workspace: Path) -> str:
@@ -4319,7 +5718,8 @@ def _write_merged_format(
         else:
             write_epub_book(target_path, chapter_pairs, title=title, author=author, lang=lang)
     elif fmt == "txt":
-        target_path.write_text(
+        _atomic_write_text(
+            target_path,
             render_plain_txt(chapter_pairs, toc_lines=toc_lines or None, title=title),
             encoding="utf-8",
         )
@@ -4328,7 +5728,7 @@ def _write_merged_format(
         if toc_lines:
             parts.append("## Table of Contents\n\n" + "\n".join(toc_lines) + "\n\n---")
         parts.extend(_strip_block_anchors(ct) for ct in chunk_texts)
-        target_path.write_text("\n\n".join(parts).rstrip() + "\n", encoding="utf-8")
+        _atomic_write_text(target_path, "\n\n".join(parts).rstrip() + "\n", encoding="utf-8")
     return target_path
 
 
@@ -4340,12 +5740,88 @@ def cmd_merge(args: argparse.Namespace, pack_root: Path) -> int:
         print(f"Error: workspace directory does not exist: {workspace}", file=sys.stderr)
         return 1
 
-    verify_res: Optional[Dict[str, Any]] = None
-    if not args.no_verify:
+    with _file_lock(workspace / ".book-ops.lock"):
+        manifest_path = workspace / "chunk-manifest.csv"
+        meta_path = workspace / ".book-scan-meta.json"
+        # Always enforce bidirectional manifest<->meta and boundary safety even with --no-verify
+        manifest_rows, meta_by_id, mm_errors = _validate_manifest_and_meta(workspace, manifest_path, meta_path)
+        if mm_errors:
+            if args.json:
+                print(json.dumps({"command": "merge", "merged": False, "errors": mm_errors}, indent=2, ensure_ascii=False))
+            else:
+                print("Merge aborted: manifest/metadata integrity check failed.", file=sys.stderr)
+                for e in mm_errors:
+                    loc = f" [{e['chunk_id']}]" if e.get("chunk_id") else ""
+                    print(f"  ERROR ({e['check']}){loc}: {e['message']}", file=sys.stderr)
+            return 1
+
+        template_epub: Optional[Path] = None
+        source_from_meta: Optional[Path] = None
+        if meta_path.is_file():
+            try:
+                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                raw_src = meta_obj.get("source")
+                if raw_src:
+                    source_from_meta = Path(str(raw_src)).expanduser().resolve()
+                template_rel = meta_obj.get("source_epub_template")
+                if template_rel:
+                    cand_tmpl = _resolve_inside_workspace(workspace, str(template_rel), "source_epub_template")
+                    if cand_tmpl.is_file():
+                        template_epub = cand_tmpl
+            except Exception as exc:
+                print(f"Error: invalid .book-scan-meta.json template/source metadata: {exc}", file=sys.stderr)
+                return 1
+
+        fmt = getattr(args, "format", "auto")
+        if fmt == "auto":
+            ext = out_path.suffix.lower()
+            fmt = "epub" if ext == ".epub" else ("txt" if ext == ".txt" else "md")
+
+        planned_outputs: List[Tuple[Path, str]] = []
+        if fmt == "both":
+            stem = out_path.with_suffix("")
+            planned_outputs.append((stem.with_suffix(".txt"), "txt"))
+            planned_outputs.append((stem.with_suffix(".epub"), "epub"))
+        else:
+            planned_outputs.append((out_path, fmt))
+
+        also_out = getattr(args, "also_out", None)
+        if also_out:
+            also_p = Path(also_out).expanduser().resolve()
+            ext2 = also_p.suffix.lower()
+            fmt2 = "epub" if ext2 == ".epub" else ("txt" if ext2 == ".txt" else "md")
+            planned_outputs.append((also_p, fmt2))
+
+        protected_chunk_files: List[Path] = []
+        for row in manifest_rows:
+            out_rel = row.get("output_path", "").strip()
+            if out_rel:
+                try:
+                    protected_chunk_files.append(_resolve_inside_workspace(workspace, out_rel, "output_path"))
+                except ValueError:
+                    pass
+
+        for target_p, _tfmt in planned_outputs:
+            try:
+                _validate_safe_output_path(
+                    target_p,
+                    workspace=workspace,
+                    source_path=source_from_meta,
+                    template_epub=template_epub,
+                    protected_paths=protected_chunk_files,
+                )
+            except ValueError as exc:
+                print(f"Merge aborted: {exc}", file=sys.stderr)
+                return 1
+
+        verify_res: Optional[Dict[str, Any]] = None
+        # Mandatory integrity/fidelity gates cannot be skipped.
         verify_res = run_verify(
             workspace=workspace,
             require_dossier=getattr(args, "require_dossier", False),
             enforce_glossary=getattr(args, "enforce_glossary", False),
+            review_signoff=getattr(args, "review_signoff", None),
+            mandatory_only=args.no_verify,
         )
         if not verify_res["passed"]:
             if args.json:
@@ -4357,113 +5833,95 @@ def cmd_merge(args: argparse.Namespace, pack_root: Path) -> int:
                     print(f"  ERROR ({e['check']}){loc}: {e['message']}", file=sys.stderr)
             return 1
 
-    manifest_rows = read_csv_rows(workspace / "chunk-manifest.csv", MANIFEST_HEADER)
-    if not manifest_rows:
-        print("Error: chunk-manifest.csv is missing or empty", file=sys.stderr)
-        return 1
+        chunk_texts: List[str] = []
+        chapter_pairs: List[Tuple[str, str]] = []
+        toc_lines: List[str] = []
+        chunks_by_href: Dict[str, List[Tuple[Optional[int], Optional[int], str]]] = {}
+        total_target_words = 0
 
-    template_epub: Optional[Path] = None
-    meta_by_id: Dict[str, Dict[str, Any]] = {}
-    meta_path = workspace / ".book-scan-meta.json"
-    if meta_path.is_file():
+        for row in manifest_rows:
+            cid = row.get("chunk_id", "").strip()
+            out_rel = row.get("output_path", "").strip()
+            if not out_rel:
+                print(f"Error: chunk '{cid}' has no output_path", file=sys.stderr)
+                return 1
+            try:
+                chunk_file = _resolve_inside_workspace(workspace, out_rel, "output_path")
+            except ValueError as exc:
+                print(f"Error: invalid output_path for '{cid}': {exc}", file=sys.stderr)
+                return 1
+            if not chunk_file.is_file():
+                print(f"Error: missing chunk output file: {chunk_file}", file=sys.stderr)
+                return 1
+            text = chunk_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not _strip_block_anchors(text).strip():
+                print(f"Error: empty chunk output file: {chunk_file}", file=sys.stderr)
+                return 1
+            chunk_texts.append(text)
+            fallback_title = row.get("semantic_unit", "").strip() or cid or "Chapter"
+            ch_title = _first_heading_or_fallback(text, fallback_title)
+            chapter_pairs.append((ch_title, text))
+            total_target_words += count_words(text)
+            chunk_toc = _extract_toc_entries(text)
+            toc_lines.extend(chunk_toc if chunk_toc else [f"- {ch_title}"])
+
+            cmeta = meta_by_id.get(cid, {})
+            href = cmeta.get("epub_href")
+            if href:
+                chunks_by_href.setdefault(str(href), []).append(
+                    (cmeta.get("epub_block_start"), cmeta.get("epub_block_end"), text)
+                )
+
+        explicit_title = getattr(args, "title", None)
+        title = explicit_title or out_path.stem or "Translated Book"
+        author = getattr(args, "author", None) or "d-transcreate"
+        lang = getattr(args, "lang", None) or _read_brief_target_lang(workspace)
+
+        outputs_written: List[str] = []
+        used_epub_preserve = False
+        can_preserve_epub = bool(template_epub and template_epub.is_file() and chunks_by_href)
+
         try:
-            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-            template_rel = meta_obj.get("source_epub_template")
-            if template_rel:
-                cand_tmpl = Path(template_rel)
-                if not cand_tmpl.is_absolute():
-                    cand_tmpl = workspace / cand_tmpl
-                if cand_tmpl.is_file():
-                    template_epub = cand_tmpl
-            for cmeta in meta_obj.get("chunks", []):
-                cid = str(cmeta.get("chunk_id", "")).strip()
-                if cid:
-                    meta_by_id[cid] = cmeta
-        except Exception:
-            template_epub = None
-            meta_by_id = {}
-
-    chunk_texts: List[str] = []
-    chapter_pairs: List[Tuple[str, str]] = []
-    toc_lines: List[str] = []
-    chunks_by_href: Dict[str, List[Tuple[Optional[int], Optional[int], str]]] = {}
-    total_target_words = 0
-
-    for row in manifest_rows:
-        cid = row.get("chunk_id", "").strip()
-        out_rel = row.get("output_path", "").strip()
-        if not out_rel:
-            print(f"Error: chunk '{cid}' has no output_path", file=sys.stderr)
+            for target_p, target_fmt in planned_outputs:
+                outputs_written.append(
+                    str(
+                        _write_merged_format(
+                            target_p,
+                            target_fmt,
+                            chapter_pairs,
+                            chunk_texts,
+                            toc_lines,
+                            title,
+                            author,
+                            lang,
+                            template_epub=template_epub,
+                            chunks_by_href=chunks_by_href,
+                            explicit_title=explicit_title,
+                        )
+                    )
+                )
+                if target_fmt == "epub" and can_preserve_epub:
+                    used_epub_preserve = True
+        except Exception as exc:
+            if args.json:
+                print(json.dumps({"command": "merge", "merged": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            else:
+                print(f"Merge aborted: {exc}", file=sys.stderr)
             return 1
-        chunk_file = Path(out_rel) if Path(out_rel).is_absolute() else (workspace / out_rel)
-        if not chunk_file.is_file():
-            print(f"Error: missing chunk output file: {chunk_file}", file=sys.stderr)
-            return 1
-        text = chunk_file.read_text(encoding="utf-8", errors="replace").strip()
-        if not text:
-            print(f"Error: empty chunk output file: {chunk_file}", file=sys.stderr)
-            return 1
-        chunk_texts.append(text)
-        fallback_title = row.get("semantic_unit", "").strip() or cid or "Chapter"
-        ch_title = _first_heading_or_fallback(text, fallback_title)
-        chapter_pairs.append((ch_title, text))
-        total_target_words += count_words(text)
-        chunk_toc = _extract_toc_entries(text)
-        toc_lines.extend(chunk_toc if chunk_toc else [f"- {ch_title}"])
 
-        cmeta = meta_by_id.get(cid, {})
-        href = cmeta.get("epub_href")
-        if href:
-            chunks_by_href.setdefault(str(href), []).append(
-                (cmeta.get("epub_block_start"), cmeta.get("epub_block_end"), text)
-            )
-
-    explicit_title = getattr(args, "title", None)
-    title = explicit_title or out_path.stem or "Translated Book"
-    author = getattr(args, "author", None) or "d-transcreate"
-    lang = getattr(args, "lang", None) or _read_brief_target_lang(workspace)
-    fmt = getattr(args, "format", "auto")
-    if fmt == "auto":
-        ext = out_path.suffix.lower()
-        fmt = "epub" if ext == ".epub" else ("txt" if ext == ".txt" else "md")
-
-    outputs_written: List[str] = []
-    used_epub_preserve = False
-    can_preserve_epub = bool(template_epub and template_epub.is_file() and chunks_by_href)
-
-    if fmt == "both":
-        stem = out_path.with_suffix("")
-        outputs_written.append(str(_write_merged_format(stem.with_suffix(".txt"), "txt", chapter_pairs, chunk_texts, toc_lines, title, author, lang)))
-        outputs_written.append(str(_write_merged_format(stem.with_suffix(".epub"), "epub", chapter_pairs, chunk_texts, toc_lines, title, author, lang, template_epub=template_epub, chunks_by_href=chunks_by_href, explicit_title=explicit_title)))
-        if can_preserve_epub:
-            used_epub_preserve = True
-    else:
-        outputs_written.append(str(_write_merged_format(out_path, fmt, chapter_pairs, chunk_texts, toc_lines, title, author, lang, template_epub=template_epub, chunks_by_href=chunks_by_href, explicit_title=explicit_title)))
-        if fmt == "epub" and can_preserve_epub:
-            used_epub_preserve = True
-
-    also_out = getattr(args, "also_out", None)
-    if also_out:
-        also_p = Path(also_out).expanduser().resolve()
-        ext2 = also_p.suffix.lower()
-        fmt2 = "epub" if ext2 == ".epub" else ("txt" if ext2 == ".txt" else "md")
-        outputs_written.append(str(_write_merged_format(also_p, fmt2, chapter_pairs, chunk_texts, toc_lines, title, author, lang, template_epub=template_epub, chunks_by_href=chunks_by_href, explicit_title=explicit_title)))
-        if fmt2 == "epub" and can_preserve_epub:
-            used_epub_preserve = True
-
-    verify_status = "PASSED" if verify_res else "SKIPPED (--no-verify)"
-    total_source_words = sum(m["source_words"] for m in verify_res["chunk_metrics"]) if verify_res else 0
-    audit_section = (
-        "## Completeness Audit\n"
-        f"- Merged timestamp: {datetime.now(timezone.utc).isoformat()}\n"
-        f"- Output path: {', '.join(outputs_written)}\n"
-        f"- Chunks merged: {len(manifest_rows)}\n"
-        f"- Verification status: {verify_status}\n"
-        f"- Source words (verified): {total_source_words}\n"
-        f"- Target words merged: {total_target_words}\n"
-        f"- EPUB layout preserved: {'yes' if used_epub_preserve else 'no'}\n"
-    )
-    _update_qa_completeness_audit(workspace / "qa-report.md", audit_section)
+        verify_status = "MANDATORY GATES PASSED (optional heuristics skipped)" if args.no_verify else "PASSED"
+        total_source_words = sum(m["source_words"] for m in verify_res["chunk_metrics"]) if verify_res else 0
+        audit_section = (
+            "## Completeness Audit\n"
+            f"- Merged timestamp: {datetime.now(timezone.utc).isoformat()}\n"
+            f"- Output path: {', '.join(outputs_written)}\n"
+            f"- Chunks merged: {len(manifest_rows)}\n"
+            f"- Verification status: {verify_status}\n"
+            f"- Source words (verified): {total_source_words}\n"
+            f"- Target words merged: {total_target_words}\n"
+            f"- EPUB layout preserved: {'yes' if used_epub_preserve else 'no'}\n"
+        )
+        _update_qa_completeness_audit(workspace / "qa-report.md", audit_section)
 
     result = {
         "command": "merge",
@@ -4519,6 +5977,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--audience", default=None, help="Target audience description")
     p_init.add_argument("--output-format", default=None, help="Output format preference (e.g., 'txt, epub')")
     p_init.add_argument("--domain", choices=["all", "fiction", "technical", "legal", "general"], default="all", help="Seed domain filter for Tier-1 glossary memory")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing workspace template artifacts")
 
     p_convert = subparsers.add_parser("convert", parents=[common], help="Convert PDF/document to EPUB and/or plain TXT")
     p_convert.add_argument("--source", required=True, help="Source PDF, EPUB, HTML, Markdown, TXT, or directory")
@@ -4534,6 +5993,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--source", required=True, help="Source file (incl. PDF/EPUB) or directory path")
     p_scan.add_argument("--workspace", required=True, help="Workspace directory path")
     p_scan.add_argument("--max-words", type=int, default=1500, help="Max words per chunk (default: 1500)")
+    p_scan.add_argument("--force", action="store_true", help="Allow resetting changed completed chunks on re-scan")
+    p_scan.add_argument("--stale-policy", choices=["error", "archive", "keep"], default=None, help="How to handle stale chunks removed by re-scan (default: error if done/output exists, else archive)")
 
     p_mine = subparsers.add_parser("mine-terms", parents=[common], help="Mine recurring entities, acronyms, and special terms across chunks")
     p_mine.add_argument("--workspace", required=True, help="Workspace directory path")
@@ -4565,6 +6026,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--strict", action="store_true", help="Escalate warnings to errors")
     p_verify.add_argument("--require-dossier", action="store_true", help="Fail if research-dossier.md is incomplete")
     p_verify.add_argument("--enforce-glossary", action="store_true", help="Treat missing project-approved glossary renderings as errors")
+    p_verify.add_argument("--review-signoff", help="Workspace-relative JSON array of source/target/finding-bound reviewer signoffs")
 
     p_merge = subparsers.add_parser("merge", parents=[common], help="Verify and merge translated chunks")
     p_merge.add_argument("--workspace", required=True, help="Workspace directory path")
@@ -4574,7 +6036,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--title", default=None, help="Book title metadata (for EPUB/TXT)")
     p_merge.add_argument("--author", default=None, help="Author metadata (for EPUB)")
     p_merge.add_argument("--lang", default=None, help="Target language code (for EPUB)")
-    p_merge.add_argument("--no-verify", action="store_true", help="Skip pre-merge verify check")
+    p_merge.add_argument("--no-verify", action="store_true", help="Skip optional heuristic verification; mandatory integrity, fidelity, and review gates remain")
+    p_merge.add_argument("--review-signoff", help="Workspace-relative JSON array of source/target/finding-bound reviewer signoffs")
     p_merge.add_argument("--require-dossier", action="store_true", help="Require complete research-dossier.md during pre-merge verify")
     p_merge.add_argument("--enforce-glossary", action="store_true", help="Enforce project-approved glossary renderings during pre-merge verify")
 

@@ -30,13 +30,14 @@ Under **all three tiers**, produce the exact same workspace artifacts (`research
 
 Whenever Phase 3 research runs (under Tier 1, Tier 2, or Tier 3), keep research telemetry synchronized in the project workspace:
 
-- **`evidence-ledger.jsonl`** and **37-column `evidence-ledger.csv`** (`d-research` v3.3 canonical header): Append one structured evidence record per verified source or claim (`claim_id`, `sub_question`, `source_title`, `source_url`, `source_type`, `date_accessed`, `access_method`, `evidence`, `quote_or_anchor`, `contradiction`, `confidence`, `notes`). `scripts/book_ops.py sync-glossary` bidirectionally bridges `evidence-ledger.jsonl` and `evidence-ledger.csv`.
+- **`evidence-ledger.jsonl`** and **37-column `evidence-ledger.csv`** (`d-research` v3.11.0 / v3.3 canonical header; legacy 14/19/22/23-column headers remain readable): Append one structured evidence record per verified source or claim (`claim_id`, `sub_question`, `source_title`, `source_url`, `source_type`, `date_accessed`, `access_method`, `evidence`, `quote_or_anchor`, `contradiction`, `confidence`, `notes`). `scripts/book_ops.py sync-glossary` bidirectionally bridges `evidence-ledger.jsonl` and `evidence-ledger.csv`.
 - **`research-coverage.json`**: Record which discovery branches (`documentary`, `community_social`), language queries, and sub-questions were executed, deferred, or blocked, along with `d_research_mode`.
 - Record `d_research_mode` in `research-dossier.md` as one of:
   - `skill_host` (Tier 1)
   - `module_bundled` (Tier 2)
   - `internal_search_fallback` (Tier 3 with live search/browser)
   - `offline_knowledge_fallback` (Tier 3 offline)
+- **D Research v3.11.0 compatibility (optional):** Live `d-research` v3.11.0 scripts require Node.js 18+ and Python 3.10+; when unavailable, fall back cleanly to Tier 3 without blocking translation. Preserve existing `evidence-ledger.csv` bytes and HMAC sidecars when no new rows are added, and never fabricate `grounding-bindings.json`, `content_hash`, or `report_render.py lint --strict --verify-only` assurance.
 
 ---
 

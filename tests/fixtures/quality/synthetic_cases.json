@@ -1,0 +1,99 @@
+{
+  "description": "Synthetic offline fixtures for Card B pure contract tests (no real user data).",
+  "fidelity_cases": {
+    "clean_vi_numbers_and_anchors": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "<!-- @b0 -->\nTemperature dropped to -5°C and efficiency rose by 12.5% (1,234 units, 12.5% target). See https://example.org/spec and note[^1].\n\n<!-- @b1 -->\n| Key | Value |\n|---|---|\n| A | 20 km |",
+      "target": "<!-- @b0 -->\nNhiệt độ giảm xuống -5°C và hiệu suất tăng 12,5% (1.234 đơn vị, mục tiêu 12,5%). Xem https://example.org/spec và chú thích[^1].\n\n<!-- @b1 -->\n| Khóa | Giá trị |\n|---|---|\n| A | 20 km |"
+    },
+    "sign_unit_repeat_mismatch": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "Delta is -15% across 200 km; repeat 10% and 10%.",
+      "target": "Độ lệch là +15% trên 200 m; lặp lại 10% và 99%."
+    },
+    "ambiguous_locale_separator": {
+      "locale": "en",
+      "source_locale": "en",
+      "source": "Total cost is 1,234 units.",
+      "target": "Total cost is 1.234 units."
+    },
+    "unchanged_prose_vs_legit_identifier": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "prose_source": "The system retries failed requests with exponential backoff after timeout.",
+      "prose_target": "The system retries failed requests with exponential backoff after timeout.",
+      "ident_source": "API_GATEWAY_V2 https://example.org/docs",
+      "ident_target": "API_GATEWAY_V2 https://example.org/docs"
+    },
+    "anchors_footnotes_urls_tables_leak": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "<!-- @b0 -->\nCheck [ref](notes.xhtml#fn1) and https://example.org/a.\n\n<!-- @b1 -->\n| Col |\n|---|\n| Val |",
+      "target": "<!-- @b0 -->\n<!-- @b0 -->\nKiểm tra liên kết bị thiếu và 灵气浓郁 chưa dịch."
+    }
+  },
+  "glossary_cases": {
+    "existing_rows": [
+      {
+        "term": "rate limit",
+        "preferred_translation": "giới hạn tần suất",
+        "forbidden_translation": "hạn chế tỷ lệ",
+        "term_class": "technical-term",
+        "context": "API",
+        "source_location": "ch01",
+        "evidence": "official-doc",
+        "confidence": "high",
+        "status": "approved",
+        "notes": ""
+      },
+      {
+        "term": "Kaelen",
+        "preferred_translation": "Kaelen",
+        "forbidden_translation": "",
+        "term_class": "proper-name",
+        "context": "character",
+        "source_location": "ch01",
+        "evidence": "story-bible",
+        "confidence": "high",
+        "status": "approved",
+        "notes": ""
+      }
+    ],
+    "proposals": [
+      {
+        "term": "rate limit",
+        "preferred_translation": "gi\u01a1\u0301i ha\u0323n t\u00e2\u0300n su\u00e2\u0301t",
+        "forbidden_translation": "giới hạn tốc độ",
+        "term_class": "technical-term",
+        "context": "API",
+        "confidence": "high",
+        "status": "proposed",
+        "notes": "merge-meta"
+      },
+      {
+        "term": "idempotent",
+        "preferred_translation": "lũy đẳng",
+        "forbidden_translation": "",
+        "term_class": "technical-term",
+        "context": "distributed",
+        "confidence": "high",
+        "status": "proposed",
+        "notes": ""
+      },
+      {
+        "term": "rate limit",
+        "preferred_translation": "ngưỡng gọi API",
+        "term_class": "technical-term",
+        "context": "API",
+        "confidence": "high",
+        "status": "proposed"
+      },
+      {
+        "term": "",
+        "preferred_translation": "invalid"
+      }
+    ]
+  }
+}

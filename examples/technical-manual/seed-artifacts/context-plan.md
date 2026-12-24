@@ -1,7 +1,7 @@
 # Context Plan
 
 ## Identification
-- skill_version: 1.1.0
+- skill_version: 1.2.0
 - platform: Generic
 - model_or_agent: unknown
 - known_context_window: unknown

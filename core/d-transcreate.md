@@ -1,6 +1,12 @@
 # D Transcreate — Canonical Entrypoint
 
-Version: 1.1.0
+Version: 1.2.0
+
+## Verification receipts (v1.2)
+
+Run `python scripts/book_ops.py verify --workspace <workspace> --json`. If `reviews` lists unresolved findings, inspect the actual source and target output. For each locally accepted finding, create a JSON array in the workspace with the returned `chunk_id`, `source_sha256`, `target_sha256`, and `finding_sha256`, plus `decision: "accepted"`, `reviewer`, and a non-empty `reason`. Supply `--review-signoff <workspace-relative-file.json>` to `verify` or `merge`. Do not generate a receipt without an actual review. Editing a source or target invalidates its prior receipt. Hard errors cannot be waived. This receipt binds the declaration to the reviewed bytes; it is not proof of an independently authenticated identity.
+
+Keep `glossary-conflicts.jsonl` with the workspace. A conflict stays open when the inbox is cleared. To resolve it, the coordinator must review the conflicting terms, choose an approved translation in `glossary.csv`, remove or resolve the competing proposal, and record `state: "resolved"` and `chosen_preferred` on the matching conflict entry. A reappearing conflict is reopened. Do not promote unresolved terms.
 
 Use this skill to translate or transcreate long documents with controlled terminology,
 consistent voice, and durable state across context windows.
@@ -67,7 +73,7 @@ Each chunk goes through four mandatory passes:
 ### Phase 6 — Merge and Final Voice Pass
 
 Run cross-chunk consistency checks and a centralized **Sliding-Window Voice & Seam Pass** over consecutive chunk pairs/chapters directly in `output/<chunk_id>.md` once all assigned chunks pass Peer Cross-Check (keeping chunk outputs, `.txt`, `.md`, and Layout-Preserving `.epub` 100% synchronized without single-prompt context overflow on book-length works). The voice pass is never delegated and never changes meaning.
-Then run `scripts/book_ops.py merge` (which invokes `verify` first unless `--no-verify`) to assemble the book into clean `.txt`, `.epub`, `.md`, or both (`.txt` + `.epub` via `--format both`), generate a Table of Contents, and record a Completeness Audit. When the input source is an `.epub` and the output is `.epub`, Anchor-Locked Layout-Preserving EPUB Mode locks each `<!-- @bN -->` block to its original XHTML container (preventing paragraph splits/merges from shifting downstream CSS classes or headings) while keeping all CSS, fonts, images, cover art, inline footnote `<a>`/`<sup>` attributes, OPF structure, and localized TOC entries intact.
+Then run `scripts/book_ops.py merge` (which always enforces mandatory integrity, fidelity and reviewer-signoff gates; `--no-verify` only skips optional heuristics) to assemble the book into clean `.txt`, `.epub`, `.md`, or both (`.txt` + `.epub` via `--format both`), generate a Table of Contents, and record a Completeness Audit. When the input source is an `.epub` and the output is `.epub`, Anchor-Locked Layout-Preserving EPUB Mode locks each `<!-- @bN -->` block to its original XHTML container (preventing paragraph splits/merges from shifting downstream CSS classes or headings) while keeping all CSS, fonts, images, cover art, inline footnote `<a>`/`<sup>` attributes, OPF structure, and localized TOC entries intact.
 
 ### Phase 7 — QA Gates
 

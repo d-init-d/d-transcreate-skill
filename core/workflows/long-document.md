@@ -45,7 +45,7 @@ When a user drops a book or manuscript and specifies only the source path and ta
 python3 scripts/book_ops.py init --source <path> --target-lang <lang> --workspace <dir> [--domain <all|fiction|technical|legal|general>]
 ```
 
-This command creates `<workspace>/`, `output/`, `summaries/`, and `proposals/`, populates `translation-brief.md` with safe defaults (`Skill version: 1.1.0`, mode `"faithful translation with light transcreation for idioms and dialogue"`), initializes empty `glossary-inbox.jsonl`, `evidence-ledger.jsonl`, 37-column `evidence-ledger.csv`, and `research-coverage.json`, seeds `glossary.csv` from `memory/glossary-<lang>.csv` (filtered by `--domain` when provided), and links `core/locales/vi-VN.md` in `style-sheet.md` when the target language is Vietnamese.
+This command creates `<workspace>/`, `output/`, `summaries/`, and `proposals/`, populates `translation-brief.md` with safe defaults (`Skill version: 1.2.0`, mode `"faithful translation with light transcreation for idioms and dialogue"`), initializes empty `glossary-inbox.jsonl`, `evidence-ledger.jsonl`, 37-column `evidence-ledger.csv`, and `research-coverage.json`, seeds `glossary.csv` from `memory/glossary-<lang>.csv` (filtered by `--domain` when provided), and links `core/locales/vi-VN.md` in `style-sheet.md` when the target language is Vietnamese.
 
 ---
 

@@ -129,9 +129,10 @@ def collect_shared_asset_files(repo_root):
         if subdir.is_dir():
             for rel in collect_files(subdir):
                 results.append(Path(subdir_name) / rel)
-    book_ops = repo_root / "scripts" / "book_ops.py"
-    if book_ops.is_file():
-        results.append(Path("scripts") / "book_ops.py")
+    for script_name in ("book_ops.py", "quality_checks.py", "glossary_ops.py"):
+        script_path = repo_root / "scripts" / script_name
+        if script_path.is_file():
+            results.append(Path("scripts") / script_name)
     return sorted(results)
 
 
@@ -166,7 +167,7 @@ def rewrite_core_references(content, shared_core_path):
 
     # Replace patterns like (../)*core/ with the shared path
     # This handles relative references from adapter files to core/
-    pattern = r'(\.\./)*core/'
+    pattern = r'(?:(?<=[\s`"\'(])|^)(\.\./)*core/'
     replacement = shared
     return re.sub(pattern, replacement, content)
 
@@ -187,7 +188,7 @@ def rewrite_core_paths_for_copy(content, rel_path):
     import re
 
     # Collapse any (../)*core/ reference down to root-relative core/
-    pattern = r'(\.\./)*core/'
+    pattern = r'(?:(?<=[\s`"\'(])|^)(\.\./)*core/'
     return re.sub(pattern, "core/", content)
 
 
@@ -321,7 +322,7 @@ def execute_copy(adapter_dir, adapter_files, core_dir, core_files, metadata_file
         shutil.copytree(
             with_d_research,
             mod_dst,
-            ignore=shutil.ignore_patterns(".git", "__pycache__"),
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", ".venv", ".pytest_cache"),
             dirs_exist_ok=True,
         )
 
@@ -495,7 +496,6 @@ def write_manifest(dest, platform, mode, core_strategy, shared_core_path,
         "target_platform": platform,
         "mode": mode,
         "core_strategy": core_strategy,
-        "source_path": str(repo_root).replace("\\", "/"),
         "build_timestamp": datetime.now(timezone.utc).isoformat(),
         "files": [{"path": r["path"], "sha256": r["sha256"]} for r in file_records],
     }
@@ -611,6 +611,10 @@ def main():
         with_d_research = Path(args.with_d_research).expanduser().resolve()
         if not with_d_research.is_dir():
             print(f"ERROR: --with-d-research directory not found: {with_d_research}",
+                  file=sys.stderr)
+            sys.exit(EXIT_ERROR)
+        if not (with_d_research / "SKILL.md").is_file():
+            print(f"ERROR: --with-d-research directory missing SKILL.md: {with_d_research}",
                   file=sys.stderr)
             sys.exit(EXIT_ERROR)
 

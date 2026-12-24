@@ -12,6 +12,7 @@ Usage:
 import argparse
 import csv
 import io
+import hashlib
 import json
 import re
 import sys
@@ -676,15 +677,40 @@ def check_c11_install_manifest(root: Path) -> List[Finding]:
 
     # Check that all listed files exist
     if "files" in manifest and isinstance(manifest["files"], list):
+        seen_paths = set()
         for entry in manifest["files"]:
-            if isinstance(entry, dict) and "path" in entry:
-                file_path = root / entry["path"]
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                relative = Path(entry["path"])
+                try:
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise ValueError("non-relative path")
+                    file_path = (root / relative).resolve()
+                    file_path.relative_to(root.resolve())
+                    if file_path in seen_paths:
+                        raise ValueError("duplicate manifest path")
+                    seen_paths.add(file_path)
+                except (ValueError, OSError):
+                    findings.append(Finding("C11", "error", "Manifest path is outside package or duplicated", ".d-transcreate-manifest.json"))
+                    continue
                 if not file_path.is_file():
                     findings.append(Finding(
                         "C11", "error",
                         f"Manifest lists file that does not exist: {entry['path']}",
                         entry["path"]
                     ))
+                elif isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"]):
+                    actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                    if actual_sha != entry["sha256"].strip().lower():
+                        findings.append(Finding(
+                            "C11", "error",
+                            f"Manifest SHA-256 mismatch for {entry['path']} "
+                            f"(expected {entry['sha256'][:12]}..., got {actual_sha[:12]}...)",
+                            entry["path"]
+                        ))
+                else:
+                    findings.append(Finding("C11", "error", "Manifest entry missing a valid SHA-256", entry["path"]))
+            else:
+                findings.append(Finding("C11", "error", "Invalid file entry in install manifest", ".d-transcreate-manifest.json"))
 
     return findings
 
@@ -1503,6 +1529,20 @@ def check_c23_book_ops_cli(root: Path) -> List[Finding]:
             f"scripts/book_ops.py missing subcommand definition(s): {', '.join(missing)}",
             "scripts/book_ops.py",
         ))
+
+    for aux_name in ("quality_checks.py", "glossary_ops.py"):
+        aux_path = scripts_dir / aux_name
+        if aux_path.is_file():
+            try:
+                compile(aux_path.read_text(encoding="utf-8"), str(aux_path), "exec")
+            except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+                findings.append(Finding(
+                    "C23", "error",
+                    f"Invalid auxiliary script scripts/{aux_name}: {exc}",
+                    f"scripts/{aux_name}",
+                ))
+        elif f"from {aux_name[:-3]} import" in text:
+            findings.append(Finding("C23", "error", f"Required auxiliary script scripts/{aux_name} missing", f"scripts/{aux_name}"))
 
     return findings
 

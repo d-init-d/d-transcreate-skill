@@ -504,7 +504,8 @@ class PackSmokeTests(unittest.TestCase):
                 src_text = (ws / "source_chunks" / f"{cid}.md").read_text(encoding="utf-8")
                 # Keep full paragraph structure and sufficient word count with scene markers
                 paras = [p.strip() for p in src_text.split("\n\n") if p.strip()]
-                paras[0] = f"# Scene {idx} Translated ({cid})"
+                # Keep scene numbering once; internal chunk IDs must not leak in published prose.
+                paras[0] = f"# Scene {idx} Translated"
                 translated = "\n\n".join(paras) + "\n"
                 valid_outputs[cid] = translated
                 out_file = ws / row["output_path"]
@@ -556,7 +557,7 @@ class PackSmokeTests(unittest.TestCase):
             self.assertEqual(merge_data["chunks_merged"], 3)
             merged_text = merged_out.read_text(encoding="utf-8")
             for idx, row in enumerate(manifest_rows, 1):
-                self.assertIn(f"# Scene {idx} Translated ({row['chunk_id']})", merged_text)
+                self.assertIn(f"# Scene {idx} Translated", merged_text)
             self.assertIn("## Completeness Audit", (ws / "qa-report.md").read_text(encoding="utf-8"))
 
     def test_antigravity_adapter_builds_and_validates(self):
