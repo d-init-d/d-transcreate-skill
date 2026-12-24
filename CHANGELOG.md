@@ -4,6 +4,28 @@ All notable changes to this skill pack are documented here.
 
 This project follows semantic versioning.
 
+## 1.2.0 — 2026-12-24
+
+Integrity and reviewability across the book pipeline, with deterministic checks at the CLI boundary.
+
+### Added
+- Path-qualified chunk identities, source SHA-256 receipts, bidirectional manifest validation and workspace-bound output checks.
+- Structured fidelity findings for numeric values, units, links, footnotes, table retention, script leakage and unchanged prose. Review-required findings use explicit source, target and finding-bound reviewer receipts.
+- Pure glossary planning and persistent conflict records; worker proposals cannot approve themselves or silently export conflicting terms to shared memory.
+- Optional D Research v3.11.0 draft ledger bridge with exact header validation, no manufactured provenance and byte-preserving no-op sync; canonical validation requires a pinned offline upstream validator.
+- Synthetic regression suites for engine integrity, quality contracts, integrated CLI gates, and failed-rescan/merge recovery.
+
+### Changed
+- Merge always enforces mandatory inventory, integrity, fidelity, glossary and review checks, including when `--no-verify` skips optional heuristics; glossary promotion rechecks current strict QA.
+- Adapter builds include the QA and glossary modules; installation manifests validate recorded SHA-256 values and omit local source paths.
+- PDF diagnostics explicitly record layout preservation limits; EPUB reconstruction validates anchor and asset integrity before committing outputs.
+
+### Migration
+- Existing manifests without source digests are accepted without inventing hashes; rescan to establish current source digests and inventory. Use explicit `--allow-legacy-no-meta` only for legacy migration.
+- Resolve review-required findings using `verify --json`, then supply a workspace-relative `--review-signoff` receipt to verify or merge.
+- In glossary migration, retain `glossary-conflicts.jsonl`. Resolve conflicting rows explicitly before promotion. Do not delete the file as a substitute for review.
+- Deterministic tests do not establish literary translation quality or coverage across all languages.
+
 ## 1.1.0 — 2026-11-17
 
 Reliability, intelligence, and QA depth release: eliminates EPUB DOM layout drift on paragraph splits, upgrades PDF header/footnote extraction, adds whole-book entity mining and zero-overhead worker packet bundling, guards cross-book translation memory against domain pollution, and authenticates the Vietnamese publishing profile.

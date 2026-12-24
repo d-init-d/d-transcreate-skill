@@ -30,13 +30,16 @@ Under **all three tiers**, produce the exact same workspace artifacts (`research
 
 Whenever Phase 3 research runs (under Tier 1, Tier 2, or Tier 3), keep research telemetry synchronized in the project workspace:
 
-- **`evidence-ledger.jsonl`** and **37-column `evidence-ledger.csv`** (`d-research` v3.3 canonical header): Append one structured evidence record per verified source or claim (`claim_id`, `sub_question`, `source_title`, `source_url`, `source_type`, `date_accessed`, `access_method`, `evidence`, `quote_or_anchor`, `contradiction`, `confidence`, `notes`). `scripts/book_ops.py sync-glossary` bidirectionally bridges `evidence-ledger.jsonl` and `evidence-ledger.csv`.
+- **`evidence-ledger.jsonl`** and **37-column `evidence-ledger.csv`** (`d-research` v3.11.0 / v3.3 canonical header; legacy 14/19/22/23-column headers remain readable): Append one structured evidence record per verified source or claim (`claim_id`, `sub_question`, `source_title`, `source_url`, `source_type`, `date_accessed`, `access_method`, `evidence`, `quote_or_anchor`, `contradiction`, `confidence`, `notes`). `scripts/book_ops.py sync-glossary` bidirectionally bridges `evidence-ledger.jsonl` and `evidence-ledger.csv`.
 - **`research-coverage.json`**: Record which discovery branches (`documentary`, `community_social`), language queries, and sub-questions were executed, deferred, or blocked, along with `d_research_mode`.
 - Record `d_research_mode` in `research-dossier.md` as one of:
   - `skill_host` (Tier 1)
   - `module_bundled` (Tier 2)
   - `internal_search_fallback` (Tier 3 with live search/browser)
   - `offline_knowledge_fallback` (Tier 3 offline)
+- **D Research v3.11.0 compatibility (optional; reference commit `47265c19e8d62040ec6b3f63337eca6cda8fd888`):** Live `d-research` v3.11.0 scripts require Node.js 18+ and Python 3.10+; when unavailable, fall back cleanly to Tier 3 without blocking translation.
+  - **Draft sparse JSONL vs. upstream canonical 37-column ledger:** `evidence-ledger.jsonl` holds draft sparse translation research records (`claim_id`, `evidence`, optional source/policy fields). Bridging into 37-column `evidence-ledger.csv` MUST NEVER manufacture `source_access_class`, `subject_class`, `purpose_category`, `policy_tier`, `data_sensitivity`, `discovery_disposition`, `reporting_disposition`, `redaction_class`, `content_hash`, `grounding-bindings.json`, or `report_render.py lint --strict --verify-only` assurance. A 37-column CSV with blank policy fields is a **draft translation ledger only** (`LED_POLICY_INCOMPLETE`, `review`), never upstream release assurance.
+  - **Pre-write validation, pinned canonical delegation & exact no-op preservation:** `scripts/quality_checks.py validate_ledger(..., mode='draft')` provides partial offline diagnostics only (never release assurance). Strict `mode='canonical'` rejects sparse/legacy/reordered shapes and delegates offline to a pinned copy of `d-research-skill@47265c19e8d62040ec6b3f63337eca6cda8fd888` `scripts/evidence_ledger.py` (SHA-256 verified), failing closed (`LED_UPSTREAM_UNAVAILABLE`) when unavailable. Reject invalid or contradictory records before mutating files, and preserve existing `evidence-ledger.csv` bytes and `.hmac` sidecars untouched on no-op syncs.
 
 ---
 

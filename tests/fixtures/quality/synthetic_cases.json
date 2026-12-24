@@ -1,0 +1,168 @@
+{
+  "description": "Synthetic offline fixtures for Card B pure contract tests (no real user data).",
+  "fidelity_cases": {
+    "clean_vi_numbers_and_anchors": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "<!-- @b0 -->\nTemperature dropped to -5°C and efficiency rose by 12.5% (1,234 units, 12.5% target). See https://example.org/spec and note[^1].\n\n<!-- @b1 -->\n| Key | Value |\n|---|---|\n| A | 20 km |",
+      "target": "<!-- @b0 -->\nNhiệt độ giảm xuống -5°C và hiệu suất tăng 12,5% (1.234 đơn vị, mục tiêu 12,5%). Xem https://example.org/spec và chú thích[^1].\n\n<!-- @b1 -->\n| Khóa | Giá trị |\n|---|---|\n| A | 20 km |"
+    },
+    "sign_unit_repeat_mismatch": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "Delta is -15% across 200 km; repeat 10% and 10%.",
+      "target": "Độ lệch là +15% trên 200 m; lặp lại 10% và 99%."
+    },
+    "ambiguous_locale_separator": {
+      "locale": "en",
+      "source_locale": "en",
+      "source": "Total cost is 1,234 units.",
+      "target": "Total cost is 1.234 units."
+    },
+    "unchanged_prose_vs_legit_identifier": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "prose_source": "The system retries failed requests with exponential backoff after timeout.",
+      "prose_target": "The system retries failed requests with exponential backoff after timeout.",
+      "ident_source": "API_GATEWAY_V2 https://example.org/docs",
+      "ident_target": "API_GATEWAY_V2 https://example.org/docs"
+    },
+    "anchors_footnotes_urls_tables_leak": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "<!-- @b0 -->\nCheck [ref](notes.xhtml#fn1) and https://example.org/a.\n\n<!-- @b1 -->\n| Col |\n|---|\n| Val |",
+      "target": "<!-- @b0 -->\n<!-- @b0 -->\nKiểm tra liên kết bị thiếu và 灵气浓郁 chưa dịch."
+    },
+    "translated_heading_unchanged_body_negative": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Chapter 1: Battery Safety\n\nThe battery delivers 140 W and remains stable throughout the endurance test.",
+      "target": "# Chương 1: An toàn pin\n\nThe battery delivers 140 W and remains stable throughout the endurance test."
+    },
+    "translated_heading_translated_body_positive": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Chapter 1: Battery Safety\n\nThe battery delivers 140 W and remains stable throughout the endurance test.",
+      "target": "# Chương 1: An toàn pin\n\nPin cung cấp 140 W và duy trì ổn định trong suốt bài kiểm tra độ bền."
+    },
+    "partial_untranslated_paragraph_negative": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Section 2\n\nFirst paragraph describes the circuit layout.\n\nSecond paragraph explains why thermal throttling activates above 85°C under sustained load.",
+      "target": "# Mục 2\n\nĐoạn đầu tiên mô tả bố cục mạch điện.\n\nSecond paragraph explains why thermal throttling activates above 85°C under sustained load."
+    },
+    "partial_untranslated_paragraph_positive": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "source": "# Section 2\n\nFirst paragraph describes the circuit layout.\n\nSecond paragraph explains why thermal throttling activates above 85°C under sustained load.",
+      "target": "# Mục 2\n\nĐoạn đầu tiên mô tả bố cục mạch điện.\n\nĐoạn thứ hai giải thích vì sao cơ chế giảm xung nhiệt kích hoạt trên 85°C khi chịu tải kéo dài."
+    },
+    "protected_name_vietnamese_multiword_positive": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "protected_names": [
+        "Nguyễn Văn A"
+      ],
+      "source": "The report was reviewed by Nguyễn Văn A yesterday.",
+      "target": "Báo cáo đã được Nguyễn Văn A rà soát hôm qua."
+    },
+    "protected_name_vietnamese_multiword_negative": {
+      "locale": "vi-VN",
+      "source_locale": "en",
+      "protected_names": [
+        "Nguyễn Văn A"
+      ],
+      "source": "The report was reviewed by Nguyễn Văn A yesterday.",
+      "target": "Báo cáo đã được Nguyễn Văn An rà soát hôm qua."
+    },
+    "protected_name_nospace_cjk_bounded_positive": {
+      "locale": "ja-JP",
+      "source_locale": "en",
+      "protected_names": [
+        "東京"
+      ],
+      "source": "The conference is held in 東京 this autumn.",
+      "target": "今秋の会議は 東京 で開催されます。"
+    },
+    "protected_name_nospace_cjk_uncertain_boundary": {
+      "locale": "ja-JP",
+      "source_locale": "en",
+      "protected_names": [
+        "東京"
+      ],
+      "source": "The conference is held in 東京 this autumn.",
+      "target": "今秋の会議は東京都で開催されます。"
+    },
+    "protected_name_nospace_thai_uncertain_boundary": {
+      "locale": "th-TH",
+      "source_locale": "en",
+      "protected_names": [
+        "กรุงเทพ"
+      ],
+      "source": "The delegation arrived in กรุงเทพ on Monday.",
+      "target": "คณะผู้แทนเดินทางถึงกรุงเทพมหานครในวันจันทร์"
+    }
+  },
+  "glossary_cases": {
+    "existing_rows": [
+      {
+        "term": "rate limit",
+        "preferred_translation": "giới hạn tần suất",
+        "forbidden_translation": "hạn chế tỷ lệ",
+        "term_class": "technical-term",
+        "context": "API",
+        "source_location": "ch01",
+        "evidence": "official-doc",
+        "confidence": "high",
+        "status": "approved",
+        "notes": ""
+      },
+      {
+        "term": "Kaelen",
+        "preferred_translation": "Kaelen",
+        "forbidden_translation": "",
+        "term_class": "proper-name",
+        "context": "character",
+        "source_location": "ch01",
+        "evidence": "story-bible",
+        "confidence": "high",
+        "status": "approved",
+        "notes": ""
+      }
+    ],
+    "proposals": [
+      {
+        "term": "rate limit",
+        "preferred_translation": "giới hạn tần suất",
+        "forbidden_translation": "giới hạn tốc độ",
+        "term_class": "technical-term",
+        "context": "API",
+        "confidence": "high",
+        "status": "proposed",
+        "notes": "merge-meta"
+      },
+      {
+        "term": "idempotent",
+        "preferred_translation": "lũy đẳng",
+        "forbidden_translation": "",
+        "term_class": "technical-term",
+        "context": "distributed",
+        "confidence": "high",
+        "status": "proposed",
+        "notes": ""
+      },
+      {
+        "term": "rate limit",
+        "preferred_translation": "ngưỡng gọi API",
+        "term_class": "technical-term",
+        "context": "API",
+        "confidence": "high",
+        "status": "proposed"
+      },
+      {
+        "term": "",
+        "preferred_translation": "invalid"
+      }
+    ]
+  }
+}

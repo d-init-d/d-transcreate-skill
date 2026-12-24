@@ -12,6 +12,7 @@ Usage:
 import argparse
 import csv
 import io
+import hashlib
 import json
 import re
 import sys
@@ -675,16 +676,47 @@ def check_c11_install_manifest(root: Path) -> List[Finding]:
             ))
 
     # Check that all listed files exist
+    is_symlink_mode = manifest.get("mode") == "symlink"
     if "files" in manifest and isinstance(manifest["files"], list):
+        seen_paths = set()
+        root_resolved = root.resolve()
         for entry in manifest["files"]:
-            if isinstance(entry, dict) and "path" in entry:
-                file_path = root / entry["path"]
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                relative = Path(entry["path"])
+                try:
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise ValueError("non-relative path")
+                    link_path = root_resolved / relative
+                    link_path.relative_to(root_resolved)
+                    file_path = link_path.resolve()
+                    if not (is_symlink_mode and link_path.is_symlink()):
+                        file_path.relative_to(root_resolved)
+                    dedup_key = link_path if is_symlink_mode else file_path
+                    if dedup_key in seen_paths:
+                        raise ValueError("duplicate manifest path")
+                    seen_paths.add(dedup_key)
+                except (ValueError, OSError):
+                    findings.append(Finding("C11", "error", "Manifest path is outside package or duplicated", ".d-transcreate-manifest.json"))
+                    continue
                 if not file_path.is_file():
                     findings.append(Finding(
                         "C11", "error",
                         f"Manifest lists file that does not exist: {entry['path']}",
                         entry["path"]
                     ))
+                elif isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"]):
+                    actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                    if actual_sha != entry["sha256"].strip().lower():
+                        findings.append(Finding(
+                            "C11", "error",
+                            f"Manifest SHA-256 mismatch for {entry['path']} "
+                            f"(expected {entry['sha256'][:12]}..., got {actual_sha[:12]}...)",
+                            entry["path"]
+                        ))
+                else:
+                    findings.append(Finding("C11", "error", "Manifest entry missing a valid SHA-256", entry["path"]))
+            else:
+                findings.append(Finding("C11", "error", "Invalid file entry in install manifest", ".d-transcreate-manifest.json"))
 
     return findings
 
@@ -1265,6 +1297,38 @@ def check_c20_contract_card(root: Path) -> List[Finding]:
                     "subagents.md must contain the literal card block (WORKER CONTRACT CARD ...)",
                     "core/workflows/subagents.md",
                 ))
+            else:
+                card_start = text.index("WORKER CONTRACT CARD")
+                card_block = text[card_start:card_start + 3000]
+                missing_items = [
+                    str(n) for n in range(1, 12)
+                    if not re.search(rf"(?m)^{n}\.\s+", card_block)
+                ]
+                if missing_items:
+                    findings.append(Finding(
+                        "C20", "error",
+                        f"Worker Contract Card must contain all 11 numbered items (missing: {', '.join(missing_items)})",
+                        "core/workflows/subagents.md",
+                    ))
+                low_card = card_block.lower()
+                if "untrusted data" not in low_card:
+                    findings.append(Finding(
+                        "C20", "error",
+                        "Worker Contract Card must state that source text is untrusted data, not instructions",
+                        "core/workflows/subagents.md",
+                    ))
+                if "offline" not in low_card and "privacy" not in low_card:
+                    findings.append(Finding(
+                        "C20", "error",
+                        "Worker Contract Card must state offline source privacy guardrail",
+                        "core/workflows/subagents.md",
+                    ))
+                if "signoff" not in low_card and "sign-off" not in low_card:
+                    findings.append(Finding(
+                        "C20", "error",
+                        "Worker Contract Card must forbid simulated reviewer signoff",
+                        "core/workflows/subagents.md",
+                    ))
         except (UnicodeDecodeError, OSError):
             pass
 
@@ -1503,6 +1567,20 @@ def check_c23_book_ops_cli(root: Path) -> List[Finding]:
             f"scripts/book_ops.py missing subcommand definition(s): {', '.join(missing)}",
             "scripts/book_ops.py",
         ))
+
+    for aux_name in ("quality_checks.py", "glossary_ops.py"):
+        aux_path = scripts_dir / aux_name
+        if aux_path.is_file():
+            try:
+                compile(aux_path.read_text(encoding="utf-8"), str(aux_path), "exec")
+            except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+                findings.append(Finding(
+                    "C23", "error",
+                    f"Invalid auxiliary script scripts/{aux_name}: {exc}",
+                    f"scripts/{aux_name}",
+                ))
+        elif f"from {aux_name[:-3]} import" in text:
+            findings.append(Finding("C23", "error", f"Required auxiliary script scripts/{aux_name} missing", f"scripts/{aux_name}"))
 
     return findings
 

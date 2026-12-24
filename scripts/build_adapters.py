@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import subprocess
 import tempfile
@@ -129,22 +130,237 @@ def collect_shared_asset_files(repo_root):
         if subdir.is_dir():
             for rel in collect_files(subdir):
                 results.append(Path(subdir_name) / rel)
-    book_ops = repo_root / "scripts" / "book_ops.py"
-    if book_ops.is_file():
-        results.append(Path("scripts") / "book_ops.py")
+    for script_name in ("book_ops.py", "quality_checks.py", "glossary_ops.py"):
+        script_path = repo_root / "scripts" / script_name
+        if script_path.is_file():
+            results.append(Path("scripts") / script_name)
     return sorted(results)
 
 
-def promote_staging(staging, dest):
-    """Copy every file staged under `staging` into `dest`, preserving layout."""
-    for src in sorted(staging.rglob("*")):
-        if src.is_file():
-            rel = src.relative_to(staging)
-            dst = dest / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_symlink():
+class PostPromoteValidationError(RuntimeError):
+    """Raised when post-promotion validation fails so the transaction rolls back."""
+
+    def __init__(self, message, stdout=""):
+        super().__init__(message)
+        self.stdout = stdout
+
+
+class RollbackIncompleteError(RuntimeError):
+    """Raised when rollback itself fails; backup_dir is preserved for manual recovery."""
+
+    def __init__(self, message, backup_dir, rollback_errors, original_error):
+        super().__init__(message)
+        self.backup_dir = backup_dir
+        self.rollback_errors = rollback_errors
+        self.original_error = original_error
+
+
+def _path_is_within(root, candidate):
+    """Python 3.8-compatible containment check without following the final symlink."""
+    root_real = os.path.normcase(os.path.realpath(str(root)))
+    candidate = Path(candidate)
+    cand_abs = os.path.normcase(os.path.join(os.path.realpath(str(candidate.parent)), candidate.name))
+    try:
+        return os.path.commonpath([root_real, cand_abs]) == root_real
+    except ValueError:
+        return False
+
+
+def _validate_dest_root(dest):
+    """Verify destination root is safe before creating backups or mutating anything."""
+    if dest.is_symlink() and not dest.is_dir():
+        raise ValueError(f"Destination is a non-directory symlink: {dest}")
+    if dest.exists() and not dest.is_dir():
+        raise ValueError(f"Destination exists and is not a directory: {dest}")
+
+
+def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
+    """
+    Transactionally promote every file, directory, and symlink staged under
+    `staging` into `dest`, preserving unrelated files and rolling back all
+    changes (including replaced module links/dirs, prior manifest, symlinks,
+    and newly created directories) if any write or `post_promote_check` fails.
+
+    If rollback itself encounters an error, `backup_dir` is preserved on disk
+    (never discarded) and `RollbackIncompleteError` is raised with a recovery
+    diagnostic pointing to `backup_dir`.
+    """
+    staging = Path(staging)
+    dest = Path(dest)
+    _validate_dest_root(dest)
+    dest = dest.resolve()
+
+    # Pre-verify all staged and replace_dirs paths remain strictly inside dest
+    staged_entries = []
+
+    def _collect_staged(curr):
+        for entry in sorted(curr.iterdir(), key=lambda p: p.name):
+            rel = entry.relative_to(staging)
+            if ".." in rel.parts or rel.is_absolute():
+                raise ValueError(f"Unsafe staged relative path: {rel}")
+            if entry.is_symlink():
+                staged_entries.append((entry, rel, "symlink"))
+            elif entry.is_dir():
+                staged_entries.append((entry, rel, "dir"))
+                _collect_staged(entry)
+            elif entry.is_file():
+                staged_entries.append((entry, rel, "file"))
+
+    _collect_staged(staging)
+
+    norm_replace_dirs = []
+    for rd in replace_dirs:
+        rel_rd = Path(rd)
+        if ".." in rel_rd.parts or rel_rd.is_absolute():
+            raise ValueError(f"Unsafe replace_dirs path: {rel_rd}")
+        target_rd = dest / rel_rd
+        if not _path_is_within(dest, target_rd):
+            raise ValueError(f"replace_dirs target escapes destination: {target_rd}")
+        norm_replace_dirs.append(rel_rd)
+
+    dest_existed_before = dest.exists()
+    backup_dir = Path(tempfile.mkdtemp(prefix="dtc-rollback-"))
+    created_paths = []
+    created_dirs = []
+    backed_up = []
+    backed_up_targets = set()
+
+    def _ensure_dir_tracked(d):
+        missing = []
+        cur = d
+        while not cur.exists() and not cur.is_symlink():
+            missing.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        for m in reversed(missing):
+            m.mkdir()
+            created_dirs.append(m)
+
+    def _backup_and_remove_existing(dst, rel, bk_prefix="files"):
+        if dst in backed_up_targets:
+            if dst.is_symlink() or dst.is_file():
                 dst.unlink()
-            shutil.copy2(src, dst)
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            return True
+        if dst.is_symlink():
+            link_target = os.readlink(dst)
+            link_is_dir = dst.is_dir() or bool(getattr(dst.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0))
+            bk = backup_dir / bk_prefix / rel
+            bk.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(link_target, bk, target_is_directory=link_is_dir)
+            backed_up.append((dst, "symlink", (bk, link_is_dir)))
+            backed_up_targets.add(dst)
+            dst.unlink()
+            return True
+        if dst.is_dir():
+            bk = backup_dir / bk_prefix / rel
+            bk.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(dst, bk, symlinks=True)
+            backed_up.append((dst, "dir", bk))
+            backed_up_targets.add(dst)
+            shutil.rmtree(dst)
+            return True
+        if dst.exists():
+            bk = backup_dir / bk_prefix / rel
+            bk.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dst, bk)
+            backed_up.append((dst, "file", bk))
+            backed_up_targets.add(dst)
+            dst.unlink()
+            return True
+        return False
+
+    rollback_incomplete = False
+    try:
+        if not dest_existed_before:
+            _ensure_dir_tracked(dest)
+
+        # Handle replaced directories/links (e.g., modules/d-research) INSIDE transaction
+        for rel_rd in norm_replace_dirs:
+            dst_rd = dest / rel_rd
+            if not _path_is_within(dest, dst_rd):
+                raise ValueError(f"replace_dirs target escapes destination: {dst_rd}")
+            if dst_rd.is_symlink() or dst_rd.exists():
+                _backup_and_remove_existing(dst_rd, rel_rd, bk_prefix="replaced")
+
+        for src, rel, kind in staged_entries:
+            dst = dest / rel
+            if not _path_is_within(dest, dst):
+                raise ValueError(f"Staged target escapes destination: {dst}")
+            if kind == "dir":
+                if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+                    _backup_and_remove_existing(dst, rel)
+                _ensure_dir_tracked(dst)
+            elif kind == "symlink":
+                _ensure_dir_tracked(dst.parent)
+                existed = _backup_and_remove_existing(dst, rel)
+                if not existed:
+                    created_paths.append(dst)
+                os.symlink(os.readlink(src), dst, target_is_directory=src.is_dir())
+            elif kind == "file":
+                _ensure_dir_tracked(dst.parent)
+                existed = _backup_and_remove_existing(dst, rel)
+                if not existed:
+                    created_paths.append(dst)
+                shutil.copy2(src, dst)
+
+        if post_promote_check is not None:
+            post_promote_check(dest)
+    except Exception as orig_exc:
+        rollback_errors = []
+        # 1. Remove newly created files/symlinks
+        for cp in reversed(created_paths):
+            try:
+                if cp.is_symlink() or cp.is_file():
+                    cp.unlink()
+                elif cp.is_dir():
+                    shutil.rmtree(cp)
+            except OSError as e:
+                rollback_errors.append(f"remove created {cp}: {e}")
+
+        # 2. Restore backed-up files/symlinks/directories
+        for dst, kind, ref in reversed(backed_up):
+            try:
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+                elif dst.is_dir():
+                    shutil.rmtree(dst)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "symlink":
+                    bk, link_is_dir = ref
+                    os.symlink(os.readlink(bk), dst, target_is_directory=link_is_dir)
+                elif kind == "dir":
+                    shutil.copytree(ref, dst, symlinks=True)
+                else:
+                    shutil.copy2(ref, dst)
+            except OSError as e:
+                rollback_errors.append(f"restore {dst} ({kind}): {e}")
+
+        # 3. Remove newly created empty directories (bottom-up)
+        for cd in reversed(created_dirs):
+            try:
+                if cd.is_dir() and not cd.is_symlink():
+                    cd.rmdir()
+            except OSError:
+                # Non-empty dirs (e.g. containing restored or unrelated files) must remain
+                pass
+
+        if rollback_errors:
+            rollback_incomplete = True
+            diag = (
+                f"RECOVERY: Incomplete rollback after failure ({orig_exc}); "
+                f"backup preserved at: {backup_dir}. Errors: {'; '.join(rollback_errors)}"
+            )
+            print(diag, file=sys.stderr)
+            raise RollbackIncompleteError(
+                diag, backup_dir=backup_dir, rollback_errors=rollback_errors, original_error=orig_exc
+            ) from orig_exc
+        raise
+    finally:
+        if not rollback_incomplete:
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def rewrite_core_references(content, shared_core_path):
@@ -166,7 +382,7 @@ def rewrite_core_references(content, shared_core_path):
 
     # Replace patterns like (../)*core/ with the shared path
     # This handles relative references from adapter files to core/
-    pattern = r'(\.\./)*core/'
+    pattern = r'(?:(?<=[\s`"\'(])|^)(\.\./)*core/'
     replacement = shared
     return re.sub(pattern, replacement, content)
 
@@ -187,7 +403,7 @@ def rewrite_core_paths_for_copy(content, rel_path):
     import re
 
     # Collapse any (../)*core/ reference down to root-relative core/
-    pattern = r'(\.\./)*core/'
+    pattern = r'(?:(?<=[\s`"\'(])|^)(\.\./)*core/'
     return re.sub(pattern, "core/", content)
 
 
@@ -321,7 +537,7 @@ def execute_copy(adapter_dir, adapter_files, core_dir, core_files, metadata_file
         shutil.copytree(
             with_d_research,
             mod_dst,
-            ignore=shutil.ignore_patterns(".git", "__pycache__"),
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", ".venv", ".pytest_cache"),
             dirs_exist_ok=True,
         )
 
@@ -414,7 +630,7 @@ def execute_symlink(adapter_dir, adapter_files, core_dir, core_files, metadata_f
             mod_dst.unlink()
         elif mod_dst.exists():
             shutil.rmtree(mod_dst)
-        os.symlink(with_d_research.resolve(), mod_dst)
+        os.symlink(with_d_research.resolve(), mod_dst, target_is_directory=True)
 
     return file_records
 
@@ -495,7 +711,6 @@ def write_manifest(dest, platform, mode, core_strategy, shared_core_path,
         "target_platform": platform,
         "mode": mode,
         "core_strategy": core_strategy,
-        "source_path": str(repo_root).replace("\\", "/"),
         "build_timestamp": datetime.now(timezone.utc).isoformat(),
         "files": [{"path": r["path"], "sha256": r["sha256"]} for r in file_records],
     }
@@ -613,6 +828,10 @@ def main():
             print(f"ERROR: --with-d-research directory not found: {with_d_research}",
                   file=sys.stderr)
             sys.exit(EXIT_ERROR)
+        if not (with_d_research / "SKILL.md").is_file():
+            print(f"ERROR: --with-d-research directory missing SKILL.md: {with_d_research}",
+                  file=sys.stderr)
+            sys.exit(EXIT_ERROR)
 
     # Resolve the installable file set for the requested platform.
     if args.platform == "portable":
@@ -657,57 +876,90 @@ def main():
             print("\nUse --force to overwrite.", file=sys.stderr)
             sys.exit(EXIT_CONFLICT)
 
-    # Create destination directory
-    dest.mkdir(parents=True, exist_ok=True)
-    bundled_modules = ["modules/d-research"] if with_d_research is not None else None
+    # Verify destination root BEFORE creating backups or mutating anything
+    try:
+        _validate_dest_root(dest)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
 
-    # Execute the operation. Copy mode prepares a full staging tree first, then
-    # promotes it into the destination only after all staged files are ready.
-    if args.mode == "copy":
-        staging = Path(tempfile.mkdtemp(prefix="dtc-staging-"))
-        try:
+    bundled_modules = ["modules/d-research"] if with_d_research is not None else None
+    replace_dirs = (Path("modules") / "d-research",) if with_d_research is not None else ()
+
+    if args.mode not in ("copy", "symlink"):
+        print(f"ERROR: Unknown mode: {args.mode}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+
+    def _run_validator(target_dir):
+        validator = repo_root / "scripts" / "validate_pack.py"
+        return subprocess.run(
+            [sys.executable, str(validator), str(target_dir)],
+            capture_output=True, text=True,
+        )
+
+    def _post_promote_validate(target_dir):
+        res = _run_validator(target_dir)
+        if res.returncode != 0:
+            raise PostPromoteValidationError(
+                "post-build validation failed (destination rolled back)",
+                stdout=res.stdout,
+            )
+
+    # Stage both copy and symlink modes completely before mutating dest, then
+    # promote inside a single transaction (including replaced module links/dirs
+    # and post-promotion validation before committing/discarding backups).
+    staging = Path(tempfile.mkdtemp(prefix="dtc-staging-"))
+    try:
+        if args.mode == "copy":
             file_records = execute_copy(
                 adapter_dir, adapter_files, core_dir, core_files, metadata_files,
                 shared_files, staging, args.core_strategy, args.shared_core_path,
                 args.force, with_d_research=with_d_research,
             )
-            write_manifest(
-                staging, args.platform, args.mode, args.core_strategy,
-                args.shared_core_path, file_records, bundled_modules=bundled_modules,
+        else:
+            file_records = execute_symlink(
+                adapter_dir, adapter_files, core_dir, core_files, metadata_files,
+                shared_files, staging, args.core_strategy, args.shared_core_path,
+                args.force, with_d_research=with_d_research,
             )
-            if with_d_research is not None:
-                dest_mod = dest / "modules" / "d-research"
-                if dest_mod.is_symlink():
-                    dest_mod.unlink()
-            promote_staging(staging, dest)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-        manifest_path = dest / MANIFEST_FILENAME
-    elif args.mode == "symlink":
-        file_records = execute_symlink(
-            adapter_dir, adapter_files, core_dir, core_files, metadata_files,
-            shared_files, dest, args.core_strategy, args.shared_core_path,
-            args.force, with_d_research=with_d_research,
-        )
-        manifest_path = write_manifest(
-            dest, args.platform, args.mode, args.core_strategy,
+        write_manifest(
+            staging, args.platform, args.mode, args.core_strategy,
             args.shared_core_path, file_records, bundled_modules=bundled_modules,
         )
-    else:
-        print(f"ERROR: Unknown mode: {args.mode}", file=sys.stderr)
-        sys.exit(EXIT_ERROR)
-
-    # Optional post-build validation
-    if args.validate_after_build:
-        validator = repo_root / "scripts" / "validate_pack.py"
-        result = subprocess.run(
-            [sys.executable, str(validator), str(dest)],
-            capture_output=True, text=True,
+        # Validate staging BEFORE touching dest (skip only for relative reference paths
+        # that must be resolved against dest; post-promote validation inside the transaction
+        # still validates dest and rolls back on failure).
+        can_validate_staging = (
+            args.core_strategy != "reference"
+            or (args.shared_core_path and Path(args.shared_core_path).is_absolute())
         )
-        if result.returncode != 0:
-            print("ERROR: post-build validation failed:", file=sys.stderr)
-            sys.stderr.write(result.stdout)
-            sys.exit(EXIT_ERROR)
+        if args.validate_after_build and can_validate_staging:
+            stage_res = _run_validator(staging)
+            if stage_res.returncode != 0:
+                print("ERROR: pre-promote staging validation failed (destination untouched):", file=sys.stderr)
+                sys.stderr.write(stage_res.stdout)
+                sys.exit(EXIT_ERROR)
+
+        promote_staging(
+            staging,
+            dest,
+            replace_dirs=replace_dirs,
+            post_promote_check=_post_promote_validate if args.validate_after_build else None,
+        )
+    except PostPromoteValidationError as exc:
+        print(f"ERROR: {exc}:", file=sys.stderr)
+        if exc.stdout:
+            sys.stderr.write(exc.stdout)
+        sys.exit(EXIT_ERROR)
+    except RollbackIncompleteError:
+        sys.exit(EXIT_ERROR)
+    except Exception as exc:
+        print(f"ERROR: installation failed (destination rolled back): {exc}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    manifest_path = dest / MANIFEST_FILENAME
 
     # Summary
     print(f"Successfully installed {args.platform} adapter to: {dest}")
