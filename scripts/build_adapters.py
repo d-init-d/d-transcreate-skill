@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import subprocess
 import tempfile
@@ -156,8 +157,9 @@ class RollbackIncompleteError(RuntimeError):
 
 def _path_is_within(root, candidate):
     """Python 3.8-compatible containment check without following the final symlink."""
-    root_real = os.path.realpath(str(root))
-    cand_abs = os.path.abspath(str(candidate))
+    root_real = os.path.normcase(os.path.realpath(str(root)))
+    candidate = Path(candidate)
+    cand_abs = os.path.normcase(os.path.join(os.path.realpath(str(candidate.parent)), candidate.name))
     try:
         return os.path.commonpath([root_real, cand_abs]) == root_real
     except ValueError:
@@ -186,6 +188,7 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
     staging = Path(staging)
     dest = Path(dest)
     _validate_dest_root(dest)
+    dest = dest.resolve()
 
     # Pre-verify all staged and replace_dirs paths remain strictly inside dest
     staged_entries = []
@@ -195,9 +198,6 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
             rel = entry.relative_to(staging)
             if ".." in rel.parts or rel.is_absolute():
                 raise ValueError(f"Unsafe staged relative path: {rel}")
-            target = dest / rel
-            if not _path_is_within(dest, target):
-                raise ValueError(f"Staged target escapes destination: {target}")
             if entry.is_symlink():
                 staged_entries.append((entry, rel, "symlink"))
             elif entry.is_dir():
@@ -230,11 +230,11 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
         cur = d
         while not cur.exists() and not cur.is_symlink():
             missing.append(cur)
-            if cur == dest or cur.parent == cur:
+            if cur.parent == cur:
                 break
             cur = cur.parent
         for m in reversed(missing):
-            m.mkdir(exist_ok=True)
+            m.mkdir()
             created_dirs.append(m)
 
     def _backup_and_remove_existing(dst, rel, bk_prefix="files"):
@@ -246,7 +246,11 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
             return True
         if dst.is_symlink():
             link_target = os.readlink(dst)
-            backed_up.append((dst, "symlink", link_target))
+            link_is_dir = dst.is_dir() or bool(getattr(dst.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0))
+            bk = backup_dir / bk_prefix / rel
+            bk.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(link_target, bk, target_is_directory=link_is_dir)
+            backed_up.append((dst, "symlink", (bk, link_is_dir)))
             backed_up_targets.add(dst)
             dst.unlink()
             return True
@@ -276,11 +280,15 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
         # Handle replaced directories/links (e.g., modules/d-research) INSIDE transaction
         for rel_rd in norm_replace_dirs:
             dst_rd = dest / rel_rd
+            if not _path_is_within(dest, dst_rd):
+                raise ValueError(f"replace_dirs target escapes destination: {dst_rd}")
             if dst_rd.is_symlink() or dst_rd.exists():
                 _backup_and_remove_existing(dst_rd, rel_rd, bk_prefix="replaced")
 
         for src, rel, kind in staged_entries:
             dst = dest / rel
+            if not _path_is_within(dest, dst):
+                raise ValueError(f"Staged target escapes destination: {dst}")
             if kind == "dir":
                 if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
                     _backup_and_remove_existing(dst, rel)
@@ -290,7 +298,7 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
                 existed = _backup_and_remove_existing(dst, rel)
                 if not existed:
                     created_paths.append(dst)
-                os.symlink(os.readlink(src), dst)
+                os.symlink(os.readlink(src), dst, target_is_directory=src.is_dir())
             elif kind == "file":
                 _ensure_dir_tracked(dst.parent)
                 existed = _backup_and_remove_existing(dst, rel)
@@ -321,7 +329,8 @@ def promote_staging(staging, dest, *, replace_dirs=(), post_promote_check=None):
                     shutil.rmtree(dst)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if kind == "symlink":
-                    os.symlink(ref, dst)
+                    bk, link_is_dir = ref
+                    os.symlink(os.readlink(bk), dst, target_is_directory=link_is_dir)
                 elif kind == "dir":
                     shutil.copytree(ref, dst, symlinks=True)
                 else:
@@ -621,7 +630,7 @@ def execute_symlink(adapter_dir, adapter_files, core_dir, core_files, metadata_f
             mod_dst.unlink()
         elif mod_dst.exists():
             shutil.rmtree(mod_dst)
-        os.symlink(with_d_research.resolve(), mod_dst)
+        os.symlink(with_d_research.resolve(), mod_dst, target_is_directory=True)
 
     return file_records
 

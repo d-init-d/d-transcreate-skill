@@ -769,6 +769,37 @@ class TestPackagingAndValidatorHardening(unittest.TestCase):
         self.assertIn("https://example.com/core/docs", out_ref)
         self.assertIn("rewrite /shared/core/d-transcreate.md", out_ref)
 
+    def test_nested_destination_and_alias_transaction(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("build_adapters", REPO_ROOT / "scripts" / "build_adapters.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "a.txt").write_text("fixture", encoding="utf-8")
+            nested = root / "new-parent" / "new-mid" / "new-dest"
+            def fail(_):
+                raise ValueError("synthetic validation failure")
+            with self.assertRaises(ValueError):
+                mod.promote_staging(stage, nested, post_promote_check=fail)
+            self.assertFalse((root / "new-parent").exists())
+            mod.promote_staging(stage, nested)
+            self.assertEqual((nested / "a.txt").read_text(encoding="utf-8"), "fixture")
+            real = root / "real-parent"
+            real.mkdir()
+            alias = root / "alias-parent"
+            os.symlink(real, alias, target_is_directory=True)
+            alias_dest = alias / "nested" / "install"
+            mod.promote_staging(stage, alias_dest)
+            self.assertEqual((real / "nested" / "install" / "a.txt").read_text(encoding="utf-8"), "fixture")
+            self.assertTrue(alias.is_symlink())
+            dest = root / "cli-parent" / "portable"
+            res = subprocess.run([sys.executable, str(REPO_ROOT/"scripts"/"build_adapters.py"), "--platform", "portable", "--dest", str(dest), "--force"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((dest / ".d-transcreate-manifest.json").is_file())
+
     def test_promote_staging_rolls_back_on_failure(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("build_adapters", REPO_ROOT / "scripts" / "build_adapters.py")
@@ -776,7 +807,7 @@ class TestPackagingAndValidatorHardening(unittest.TestCase):
         spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as tmp:
             staging = Path(tmp) / "staging"
-            dest = Path(tmp) / "dest"
+            dest = (Path(tmp) / "dest").resolve()
             staging.mkdir()
             dest.mkdir()
             (dest / "a.txt").write_text("original-a", encoding="utf-8")
@@ -821,7 +852,7 @@ class TestPackagingAndValidatorHardening(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_p = Path(tmp)
+            tmp_p = Path(tmp).resolve()
             old_mod_target = tmp_p / "old-d-research"
             old_mod_target.mkdir()
             (old_mod_target / "SKILL.md").write_text("# old d-research\n", encoding="utf-8")
@@ -836,7 +867,7 @@ class TestPackagingAndValidatorHardening(unittest.TestCase):
             (dest / "notes" / "keep.txt").write_text("user-unrelated-data", encoding="utf-8")
             (dest / ".d-transcreate-manifest.json").write_text('{"prior": true}\n', encoding="utf-8")
             (dest / "modules").mkdir()
-            os.symlink(old_mod_target, dest / "modules" / "d-research")
+            os.symlink(old_mod_target, dest / "modules" / "d-research", target_is_directory=True)
 
             before_snap = self._snapshot_tree(dest)
 
@@ -883,7 +914,7 @@ class TestPackagingAndValidatorHardening(unittest.TestCase):
             # Case C: Symlink-mode staging promotion failure rolls back prior dest cleanly
             sym_stage = tmp_p / "sym_stage"
             sym_stage.mkdir()
-            os.symlink(new_mod_target, sym_stage / "modules_link")
+            os.symlink(new_mod_target, sym_stage / "modules_link", target_is_directory=True)
             (sym_stage / "z_trigger.txt").write_text("boom", encoding="utf-8")
 
             orig_copy2 = mod.shutil.copy2
@@ -951,7 +982,7 @@ class TestPackagingAndValidatorHardening(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_p = Path(tmp)
+            tmp_p = Path(tmp).resolve()
             not_a_dir = tmp_p / "regular_file.txt"
             not_a_dir.write_text("do-not-touch", encoding="utf-8")
             res = subprocess.run(

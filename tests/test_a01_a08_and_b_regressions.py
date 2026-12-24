@@ -248,6 +248,33 @@ class A01ToA08AndBRegressions(unittest.TestCase):
             self.assertEqual((ws / "chunk-manifest.csv").read_bytes(), manifest_bytes)
             self.assertEqual((ws / ".book-scan-meta.json").read_bytes(), meta_bytes)
 
+            # Late commit failure after template replacement must restore all outputs.
+            before = {p.relative_to(ws).as_posix(): p.read_bytes() for p in ws.rglob("*") if p.is_file() and p.name != ".book-ops.lock"}
+            original_replace = book_ops.os.replace
+            target_chunk = (ws / "source_chunks" / f"{rows[0]['chunk_id']}.md").resolve()
+            hit = []
+            def fail_scan_commit(src_path, dst_path):
+                if Path(dst_path).resolve() == target_chunk and "next" in Path(src_path).parts:
+                    hit.append(True)
+                    raise OSError("synthetic scan commit failure")
+                return original_replace(src_path, dst_path)
+            book_ops.os.replace = fail_scan_commit
+            try:
+                args = book_ops.build_parser().parse_args(["scan", "--source", str(changed_epub), "--workspace", str(ws), "--force", "--json"])
+                self.assertNotEqual(book_ops.cmd_scan(args, REPO_ROOT), 0)
+            finally:
+                book_ops.os.replace = original_replace
+            self.assertEqual(hit, [True])
+            after = {p.relative_to(ws).as_posix(): p.read_bytes() for p in ws.rglob("*") if p.is_file() and p.name != ".book-ops.lock"}
+            self.assertEqual(before, after)
+            # Verify the template digest is bound to the successful scan.
+            authoritative = json.loads(meta_bytes)
+            self.assertEqual(authoritative["source_epub_template_sha256"], _sha256_file(tpl))
+            tpl.write_bytes(changed_epub.read_bytes())
+            bad = json.loads(run_cli("verify", "--workspace", ws, "--strict", "--json", check=False).stdout)
+            self.assertTrue(any("EPUB template checksum mismatch" in x["message"] for x in bad["errors"]))
+            tpl.write_bytes(tpl_bytes)
+
     # ------------------------------------------------------------------
     # A04: qa_status fail/pending blocks strict verify and merge (--no-verify too)
     # ------------------------------------------------------------------
@@ -434,7 +461,7 @@ class A01ToA08AndBRegressions(unittest.TestCase):
             # Inject a commit-time failure only after output one is replaced.
             original_replace = book_ops.os.replace
             def fail_second_commit(src_path, dst_path):
-                if Path(dst_path) == out2 and ".stage." in Path(src_path).name:
+                if Path(dst_path).resolve() == out2.resolve() and ".stage." in Path(src_path).name:
                     raise OSError("synthetic second commit failure")
                 return original_replace(src_path, dst_path)
             book_ops.os.replace = fail_second_commit
@@ -447,7 +474,7 @@ class A01ToA08AndBRegressions(unittest.TestCase):
 
             # A failed restoration must retain the recovery backup rather than delete it.
             def fail_commit_and_restore(src_path, dst_path):
-                if Path(dst_path) == out1 and ".bak." in Path(src_path).name:
+                if Path(dst_path).resolve() == out1.resolve() and ".bak." in Path(src_path).name:
                     raise OSError("synthetic restore failure")
                 return fail_second_commit(src_path, dst_path)
             book_ops.os.replace = fail_commit_and_restore
@@ -460,10 +487,44 @@ class A01ToA08AndBRegressions(unittest.TestCase):
             self.assertEqual(recovery[0].read_text(encoding="utf-8"), "SENTINEL_ONE")
             self.assertEqual(out2.read_text(encoding="utf-8"), "SENTINEL_TWO")
 
+            out1.write_text("SENTINEL_ONE", encoding="utf-8")
+            audit = ws / "qa-report.md"
+            prior_audit = audit.read_bytes()
+            audit_hits = []
+            def fail_audit(src_path, dst_path):
+                if Path(dst_path).resolve() == audit.resolve() and ".stage." in Path(src_path).name:
+                    audit_hits.append(True)
+                    raise OSError("synthetic audit commit failure")
+                return original_replace(src_path, dst_path)
+            book_ops.os.replace = fail_audit
+            try:
+                self.assertNotEqual(book_ops.cmd_merge(args, REPO_ROOT), 0)
+            finally:
+                book_ops.os.replace = original_replace
+            self.assertEqual(audit_hits, [True])
+            self.assertEqual(out1.read_text(encoding="utf-8"), "SENTINEL_ONE")
+            self.assertEqual(out2.read_text(encoding="utf-8"), "SENTINEL_TWO")
+            self.assertEqual(audit.read_bytes(), prior_audit)
+
     # ------------------------------------------------------------------
     # Card B callsites: protected_names, open conflicts, QA-gated promote + domain inherit,
     # 11-item contract card, summary, single unresolved issue, reviewer requires target
     # ------------------------------------------------------------------
+    def test_worker_packet_shared_core_reference(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td).resolve()
+            _, ws, _, rows, _ = _complete_single_md_ws(t, "# Chapter 1\n\nTest output.\n", "# Chương 1\n\nKiểm tra.\n")
+            core = t / "shared-core"
+            shutil.copytree(REPO_ROOT / "core", core)
+            dest = t / "install"
+            built = subprocess.run([sys.executable, str(SCRIPTS_DIR / "build_adapters.py"), "--platform", "generic", "--dest", str(dest), "--core-strategy", "reference", "--shared-core-path", str(core), "--force"], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            packet = subprocess.run([sys.executable, str(dest / "scripts" / "book_ops.py"), "bundle-chunk", "--workspace", str(ws), "--chunk", rows[0]["chunk_id"], "--role", "fidelity-reviewer", "--json"], capture_output=True, text=True)
+            self.assertEqual(packet.returncode, 0, packet.stderr)
+            payload = json.loads(packet.stdout)
+            content = Path(payload["packet_path"]).read_text(encoding="utf-8")
+            self.assertIn(str((core / "prompts" / "fidelity-reviewer.md").resolve()), content)
+
     def test_card_b_callsites_protected_names_conflict_review_promote_and_packet(self):
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)
